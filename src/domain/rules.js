@@ -94,9 +94,11 @@ export function inBusinessHours(call) {
  * the only signal we have, and the board must keep using it.
  *
  * When the poller has joined a RingCentral log it sets `call._rc` and this
- * follows that classification instead: answered if any non-overflow leg was
- * Accepted or an agent is present; missed only when the call was truly
- * unanswered; overflow to Broadly/Nonstop is not a miss.
+ * follows that classification instead. Reached means a real person leg
+ * (Accepted or Call connected, at least 10 seconds) — not the IVR, the
+ * queue, voicemail, or a callback. A menu hang-up or a callback request is
+ * a miss. An agent on the ServiceTitan row still counts as a person.
+ * Overflow to Broadly/Nonstop is not a miss.
  */
 export const isMissed = (call) => {
   if (call?._rc) return call._rc.missed === true;
@@ -166,10 +168,11 @@ export const handledBy = (call) => CALL.agentId(call);
  * Without RingCentral: agent present and not Abandoned. Both were checked
  * because they agreed on the calls this board was built against.
  *
- * With `call._rc` (matching on): RingCentral Accepted on a non-overflow leg,
- * or a ServiceTitan agent, or a real disposition. Abandoned + Accepted is
- * answered with no disposition — it is not a miss, and it counts in the
- * average call length.
+ * With `call._rc` (matching on): a real person leg, or a ServiceTitan agent,
+ * or a disposition that is not just the menu or a callback. Abandoned plus
+ * a person who actually talked is answered with no disposition — it is not
+ * a miss, and it counts in the average call length. The queue accepting
+ * the call is not.
  */
 export const isAnswered = (call) => {
   if (call?._rc) return call._rc.answered === true;

@@ -81,13 +81,13 @@ function queueLeg({ duration = 200, name = 'Customer Care Queue', ext = '51', re
   };
 }
 
-function rcSession({ id, from, at = AT, legs, result = 'Accepted', toExt = '51', toName = 'Customer Care Queue' }) {
+function rcSession({ id, from, at = AT, legs, result = 'Accepted', toExt = '51', toName = 'Customer Care Queue', duration = 200 }) {
   return {
     id,
     direction: 'Inbound',
     result,
     startTime: at,
-    duration: 200,
+    duration,
     from: { phoneNumber: from },
     to: { extensionNumber: toExt, name: toName },
     legs,
@@ -609,7 +609,7 @@ test('a CSR who is also listed as a coordinator keeps their own row', () => {
   assert.equal(coordinators.n, 'Client Coordinators');
 });
 
-test('a queue-only accept with no talker is still credited to nobody, including coordinators', () => {
+test('a queue-only accept is a miss, credited to nobody', () => {
   const from = '8045559701';
   const call = stCall({ from, type: 'Abandoned' });
   annotateInbound([call], indexRcRecords([
@@ -620,7 +620,8 @@ test('a queue-only accept with no talker is still credited to nobody, including 
     }),
   ]), OVERFLOW);
   assert.equal(call._rc.talkerExt, null);
-  assert.equal(call._rc.answered, true);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.missed, true);
   const { rows, coordinators, otherStaff, team } = people([call], { csrIds: [CHERIE] });
   assert.equal(row(rows, 'Cherie McKesson').inbound, 0);
   assert.equal(coordinators.inbound, 0);
@@ -630,7 +631,8 @@ test('a queue-only accept with no talker is still credited to nobody, including 
   assert.equal(split.coordinators, 0);
   assert.equal(split.teamAnswered, 0);
   assert.equal(split.otherStaff, 0);
-  assert.equal(split.unattributed, 1);
+  assert.equal(split.unattributed, 0);
+  assert.equal(split.missed, 1);
   assert.equal(
     split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
     split.total,
@@ -660,6 +662,191 @@ test('Carli on extension 104 joins other staff; Wes on 116 stays unmapped', () =
   const split = splitInboundHours([carli, wes], { csrIds: [CHERIE] });
   assert.equal(split.otherStaff, 1);
   assert.equal(split.coordinators, 0);
+  assert.equal(split.unattributed, 1);
+  assert.equal(
+    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
+    split.total,
+  );
+});
+
+test('a forwarded Ring Directly leg credits the person named on it', () => {
+  const from = '8045551710';
+  const call = stCall({ from, type: 'Abandoned' });
+  const records = [rcSession({
+    id: 'fwd-name',
+    from,
+    legs: [
+      queueLeg({ duration: 30, name: 'Main Menu (Draft)', ext: '1001' }),
+      {
+        action: 'Ring Directly',
+        direction: 'Outbound',
+        result: 'Call connected',
+        duration: 95,
+        durationMs: 95_000,
+        startTime: AT,
+        from: { name: 'Main Menu (Draft)', extensionNumber: '1001' },
+        to: { phoneNumber: '+18045551212', name: 'Cherie McKesson' },
+      },
+    ],
+  })];
+  assert.equal(talkingExtension(records, OVERFLOW), '103');
+  annotateInbound([call], indexRcRecords(records), OVERFLOW);
+  assert.equal(call._rc.answered, true);
+  assert.equal(call._rc.missed, false);
+  const { rows } = people([call]);
+  assert.equal(row(rows, 'Cherie McKesson').inbound, 1);
+  assert.equal(row(rows, 'Kris Ranario').inbound, 0);
+});
+
+test('a Ring Directly leg with no name credits the extension that was ringing', () => {
+  const from = '8045551711';
+  const records = [rcSession({
+    id: 'fwd-ring',
+    from,
+    legs: [
+      {
+        result: 'No Answer',
+        duration: 6,
+        durationMs: 6_000,
+        startTime: AT,
+        from: { phoneNumber: `+1${from}` },
+        to: { extensionNumber: '103', name: 'Cherie McKesson' },
+      },
+      {
+        action: 'Ring Directly',
+        direction: 'Outbound',
+        result: 'Call connected',
+        duration: 80,
+        durationMs: 80_000,
+        startTime: AT,
+        from: { name: 'Customer Care Queue', extensionNumber: '51' },
+        to: { phoneNumber: '+18045551212' },
+      },
+    ],
+  })];
+  assert.equal(talkingExtension(records, OVERFLOW), '103');
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords(records), OVERFLOW);
+  assert.equal(call._rc.answered, true);
+  assert.equal(call._rc.talkerExt, '103');
+  const { rows } = people([call]);
+  assert.equal(row(rows, 'Cherie McKesson').inbound, 1);
+});
+
+test('a forwarded leg matches a roster name the alias list does not have', () => {
+  const records = [rcSession({
+    id: 'roster-name',
+    from: '8045551712',
+    legs: [{
+      action: 'Ring Directly',
+      result: 'Call connected',
+      duration: 40,
+      durationMs: 40_000,
+      startTime: AT,
+      to: { phoneNumber: '+18045550199', name: 'Riley Chen' },
+    }],
+  })];
+  assert.equal(talkingExtension(records, OVERFLOW), null);
+  const roster = new Map([[CHERIE, { id: CHERIE, name: 'Riley Chen' }]]);
+  assert.equal(talkingExtension(records, OVERFLOW, roster), '103');
+
+  const callerNamed = [rcSession({
+    id: 'caller-name',
+    from: '8045551713',
+    legs: [{
+      action: 'Ring Directly',
+      result: 'Call connected',
+      duration: 40,
+      durationMs: 40_000,
+      startTime: AT,
+      from: { phoneNumber: '+18045551713', name: 'Cherie McKesson' },
+      to: { phoneNumber: '+18045550199' },
+    }],
+  })];
+  assert.equal(talkingExtension(callerNamed, OVERFLOW), null);
+});
+
+test('Booked calls credit the ServiceTitan closer, not the first RingCentral talker', () => {
+  const TANISHA = 310014743;
+  employees.set(TANISHA, { id: TANISHA, name: 'Tanisha Kane' });
+  const mk = (from, ext, name) => {
+    const call = stCall({ from, type: 'Booked', agent: TANISHA });
+    const rec = rcSession({
+      id: from,
+      from,
+      legs: [
+        queueLeg({ duration: 40 }),
+        userLeg({ ext, name, duration: 80 }),
+      ],
+    });
+    return { call, rec };
+  };
+  const cherie = mk('8045551051', '103', 'Cherie McKesson');
+  const claire = mk('8045551052', '113', 'Claire Yu');
+  const paul = mk('8045551053', '114', 'Paul Maskarino');
+  const calls = [cherie.call, claire.call, paul.call];
+  annotateInbound(calls, indexRcRecords([cherie.rec, claire.rec, paul.rec]), OVERFLOW);
+  assert.equal(cherie.call._rc.talkerExt, '103');
+  assert.equal(claire.call._rc.talkerExt, '113');
+  assert.equal(paul.call._rc.talkerExt, '114');
+  const { rows } = people(calls, { csrIds: [TANISHA, CHERIE, CLAIRE, PAUL] });
+  assert.equal(row(rows, 'Tanisha Kane').inbound, 3);
+  assert.equal(row(rows, 'Cherie McKesson').inbound, 0);
+  assert.equal(row(rows, 'Claire Yu').inbound, 0);
+  assert.equal(row(rows, 'Paul Maskarino').inbound, 0);
+});
+
+test('a call with no ServiceTitan agent credits the RingCentral talker', () => {
+  const from = '8045551054';
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([
+    rcSession({
+      id: 'no-agent',
+      from,
+      legs: [userLeg({ ext: '103', name: 'Cherie McKesson', duration: 70 })],
+    }),
+  ]), OVERFLOW);
+  assert.equal(call._rc.talkerExt, '103');
+  assert.equal(call._rc.answered, true);
+  const { rows } = people([call]);
+  assert.equal(row(rows, 'Cherie McKesson').inbound, 1);
+  assert.equal(row(rows, 'Kris Ranario').inbound, 0);
+});
+
+test('one session matched to two ServiceTitan rows credits the agent once', () => {
+  const at = '2026-11-12T20:57:00.000Z'; // 3:57 PM ET
+  const from = '8045551409';
+  const session = rcSession({
+    id: 'long-409',
+    from,
+    at,
+    duration: 409,
+    legs: [
+      queueLeg({ duration: 409, at, name: 'Customer Care Queue' }),
+      userLeg({ ext: '103', name: 'Cherie McKesson', duration: 400, at }),
+    ],
+  });
+  const excused = stCall({ type: 'Excused', from, at, agent: CHERIE });
+  excused.leadCall.duration = '00:00:02';
+  const unbooked = stCall({
+    type: 'Unbooked',
+    from,
+    agent: CHERIE,
+    at: new Date(Date.parse(at) + 3000).toISOString(),
+  });
+  unbooked.leadCall.duration = '00:07:16';
+  annotateInbound([excused, unbooked], indexRcRecords([session]), OVERFLOW);
+  assert.equal(excused._rc.duplicate, true);
+  assert.equal(excused._rc.answered, false);
+  assert.equal(unbooked._rc.matched, true);
+  assert.equal(unbooked._rc.talkerExt, '103');
+  const { rows, team } = people([excused, unbooked]);
+  assert.equal(row(rows, 'Cherie McKesson').inbound, 1);
+  assert.equal(row(rows, 'Kris Ranario').inbound, 0);
+  assert.equal(team.inbound, 1);
+  const split = splitInboundHours([excused, unbooked], { csrIds: [CHERIE, KRIS] });
+  assert.equal(split.teamAnswered, 1);
+  assert.equal(split.missed, 0);
   assert.equal(split.unattributed, 1);
   assert.equal(
     split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
