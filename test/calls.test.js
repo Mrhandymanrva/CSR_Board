@@ -4,7 +4,7 @@ import { classifyCall, summarizeRc } from '../src/domain/callClass.js';
 import { annotateInbound, reduceCalls } from '../src/domain/demand.js';
 import { isAnswered, isMissed } from '../src/domain/rules.js';
 import { farPartyExternal, phoneKey } from '../src/domain/phone.js';
-import { indexRcRecords, matchCall } from '../src/rc/match.js';
+import { assignRcSessions, indexRcRecords, matchCall } from '../src/rc/match.js';
 import { createRcCache } from '../src/rc/cache.js';
 import { overflowNumbers, rcMode } from '../src/rc/client.js';
 
@@ -40,6 +40,9 @@ function rcCall({ id, from, at = AT, result = 'Accepted', broadly = null, durati
     legs.push({
       direction: 'Outbound',
       result: 'Accepted',
+      duration,
+      durationMs: duration * 1000,
+      startTime: at,
       from: { extensionNumber: '51' },
       to: { phoneNumber: broadly },
     });
@@ -47,6 +50,9 @@ function rcCall({ id, from, at = AT, result = 'Accepted', broadly = null, durati
     legs.push({
       direction: 'Inbound',
       result: 'Accepted',
+      duration,
+      durationMs: duration * 1000,
+      startTime: at,
       from: { phoneNumber: from },
       to: { extensionNumber: '101', extensionId: '42', name: 'Jordan Hale' },
     });
@@ -54,6 +60,9 @@ function rcCall({ id, from, at = AT, result = 'Accepted', broadly = null, durati
     legs.push({
       direction: 'Inbound',
       result,
+      duration,
+      durationMs: duration * 1000,
+      startTime: at,
       from: { phoneNumber: from },
       to: { extensionNumber: '51', extensionId: '2705822027' },
     });
@@ -222,13 +231,14 @@ test('a CSR accept wins over a later forward to Broadly', () => {
   assert.equal(call._rc.answeredNoDisposition, true);
 });
 
-test('session Accepted with no legs counts; a forward-only session does not', () => {
+test('a session Accepted with no user leg is not a person; a forward-only session is overflow', () => {
   const plain = summarizeRc([{
     direction: 'Inbound', result: 'Accepted', duration: 40,
     from: { phoneNumber: '+18045553020' },
-    to: { extensionNumber: '51' },
+    to: { extensionNumber: '51', name: 'Main Menu (Draft)' },
   }], OVERFLOW);
-  assert.equal(plain.accepted, true);
+  assert.equal(plain.accepted, false);
+  assert.equal(plain.systemOnly, true);
 
   const forwarded = summarizeRc([{
     direction: 'Inbound', result: 'Accepted', duration: 70,
@@ -249,8 +259,10 @@ test('matching uses caller plus 120s, and a retry is not the previous call', () 
   const index = indexRcRecords([first, queue, retry, other, outbound]);
 
   const call = stCall({ from: '(804) 555-4000', at: AT });
+  // One row keeps the closer session. S2 (80s) is nearer the 120s ServiceTitan
+  // duration than the 20s IVR session, so S1 is not glued on beside it.
   const hits = matchCall(call, index).map((r) => r.id);
-  assert.deepEqual(hits, ['S1', 'S2']);
+  assert.deepEqual(hits, ['S2']);
 
   const retryCall = stCall({ from: '8045554000', at: new Date(t + 90_000).toISOString() });
   assert.deepEqual(matchCall(retryCall, index).map((r) => r.id), ['S3']);
@@ -359,4 +371,148 @@ test('a failed refresh keeps the previous window', async () => {
   now = 1000;
   fail = true;
   assert.deepEqual(await load(), [{ id: 'ok' }]);
+});
+
+test('an IVR hang-up in Main Menu is not reached', () => {
+  const from = '8045551801';
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([{
+    id: 'ivr',
+    direction: 'Inbound',
+    result: 'Accepted',
+    startTime: AT,
+    duration: 22,
+    from: { phoneNumber: from },
+    to: { name: 'Main Menu (Draft)', extensionNumber: '1001' },
+    legs: [{
+      direction: 'Inbound',
+      action: 'Phone Call',
+      result: 'Accepted',
+      duration: 22,
+      durationMs: 22_000,
+      startTime: AT,
+      from: { phoneNumber: `+1${from}` },
+      to: { name: 'Main Menu (Draft)', extensionNumber: '1001', extensionId: '9' },
+    }],
+  }]), OVERFLOW);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.missed, true);
+  assert.equal(call._rc.talkerExt, null);
+  assert.equal(isMissed(call), true);
+  assert.equal(isAnswered(call), false);
+  const tally = reduceCalls([call], { rcEnabled: true });
+  assert.equal(tally.abandoned, 1);
+  assert.equal(tally.missedCallers, 1);
+  assert.equal(tally.reachedCallers, 0);
+});
+
+test('a callback request is not reached', () => {
+  const from = '8045551802';
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([{
+    id: 'cb',
+    direction: 'Inbound',
+    result: 'Accepted',
+    startTime: AT,
+    duration: 18,
+    from: { phoneNumber: from },
+    to: { name: 'Main Menu (Draft)' },
+    legs: [{
+      direction: 'Inbound',
+      action: 'Callback',
+      result: 'Call connected',
+      duration: 18,
+      durationMs: 18_000,
+      startTime: AT,
+      from: { phoneNumber: `+1${from}` },
+      to: { name: 'Callback Request', extensionNumber: '900' },
+    }],
+  }]), OVERFLOW);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.missed, true);
+  assert.equal(isAnswered(call), false);
+  const tally = reduceCalls([call], { rcEnabled: true });
+  assert.equal(tally.abandoned, 1);
+  assert.equal(tally.reachedCallers, 0);
+  assert.equal(tally.missedCallers, 1);
+});
+
+test('one RingCentral session pairs with the closer ServiceTitan row', () => {
+  const at = '2026-11-12T20:57:00.000Z'; // 3:57 PM ET
+  const from = '8045551409';
+  const session = {
+    id: 'long-409',
+    direction: 'Inbound',
+    result: 'Accepted',
+    startTime: at,
+    duration: 409,
+    from: { phoneNumber: from },
+    to: { name: 'Customer Care Queue', extensionNumber: '51' },
+    legs: [
+      {
+        direction: 'Inbound',
+        result: 'Accepted',
+        duration: 409,
+        durationMs: 409_000,
+        startTime: at,
+        from: { phoneNumber: `+1${from}` },
+        to: { name: 'Customer Care Queue', extensionNumber: '51' },
+      },
+      {
+        direction: 'Inbound',
+        result: 'Call connected',
+        duration: 400,
+        durationMs: 400_000,
+        startTime: at,
+        to: { extensionNumber: '103', extensionId: '103', name: 'Cherie McKesson' },
+      },
+    ],
+  };
+  const index = indexRcRecords([session]);
+  const excused = stCall({ type: 'Excused', from, at, agent: 200002561 });
+  excused.leadCall.duration = '00:00:02';
+  const unbooked = stCall({
+    type: 'Unbooked',
+    from,
+    at: new Date(Date.parse(at) + 3000).toISOString(),
+    agent: 200002561,
+  });
+  unbooked.leadCall.duration = '00:07:16';
+
+  assert.equal(matchCall(excused, index)[0].id, 'long-409');
+  assert.equal(matchCall(unbooked, index)[0].id, 'long-409');
+  const { byCall, duplicates } = assignRcSessions([excused, unbooked], index);
+  assert.deepEqual(byCall.get(excused), []);
+  assert.equal(byCall.get(unbooked)[0].id, 'long-409');
+  assert.equal(duplicates.has(excused), true);
+  assert.equal(duplicates.has(unbooked), false);
+
+  annotateInbound([excused, unbooked], index, OVERFLOW);
+  assert.equal(excused._rc.duplicate, true);
+  assert.equal(excused._rc.answered, false);
+  assert.equal(excused._rc.missed, false);
+  assert.equal(unbooked._rc.matched, true);
+  assert.equal(unbooked._rc.talkerExt, '103');
+  assert.equal(unbooked._rc.answered, true);
+  const tally = reduceCalls([excused, unbooked], { rcEnabled: true });
+  assert.equal(tally.handled, 2);
+  assert.equal(tally.abandoned, 0);
+  assert.equal(tally.reachedCallers, 1);
+});
+
+test('a later call from the same number is not the same pickup', () => {
+  const at = Date.parse(AT);
+  const from = '8045551410';
+  const index = indexRcRecords([
+    rcCall({ id: 'A', from, at: new Date(at).toISOString(), duration: 400 }),
+    rcCall({ id: 'B', from, at: new Date(at + 90_000).toISOString(), duration: 30 }),
+  ]);
+  const long = stCall({ from, at: new Date(at).toISOString(), type: 'Unbooked', agent: 1 });
+  long.leadCall.duration = '00:06:40';
+  const later = stCall({ from, at: new Date(at + 90_000).toISOString(), type: 'Excused', agent: 2 });
+  later.leadCall.duration = '00:00:30';
+  const { byCall, duplicates } = assignRcSessions([long, later], index);
+  assert.equal(duplicates.has(later), false);
+  assert.equal(byCall.get(long)[0].id, 'A');
+  assert.equal(byCall.get(later)[0].id, 'B');
 });

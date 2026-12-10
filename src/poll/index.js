@@ -95,7 +95,9 @@ async function pollCalls(offsetDays = 0) {
     });
     const ttl = offsetDays === 0 ? cfg.poll.rcToday : cfg.poll.week;
     const records = await loadCallLog(w.start, w.end, ttl, { maxPages: offsetDays === 0 ? 4 : 8 });
-    if (records != null) annotateInbound(raw, indexRcRecords(records), overflowNumbers());
+    if (records != null) {
+      annotateInbound(raw, indexRcRecords(records), overflowNumbers(), state.refs.employees);
+    }
     return reduceCalls(raw, { rcEnabled: records != null });
   } catch (e) {
     console.warn('[poll] calls unavailable:', e.message);
@@ -201,7 +203,9 @@ export async function pollRecovery() {
      hourly fetch (POLL_WEEK_MS), not a per-minute one. Unset credentials
      leave every call unclassified and isMissed on the ServiceTitan flag. */
   const records = await loadCallLog(w.start, w.end, cfg.poll.week, { maxPages: 20 });
-  if (records != null) annotateInbound(calls, indexRcRecords(records), overflowNumbers());
+  if (records != null) {
+    annotateInbound(calls, indexRcRecords(records), overflowNumbers(), state.refs.employees);
+  }
 
   const missed = calls.filter((c) => R.isMissed(c) && R.inBusinessHours(c));
   state.recovery = { ...R.recovery(missed, jobsByCustomer), days: cfg.rules.recoveryDays };

@@ -192,21 +192,30 @@ function callDirection(call) {
 
 /**
  * Who the call counts for on the People table.
- * Inbound prefers the RingCentral talker (`call._rc.talkerExt`), the longest
- * user leg on the log the poller already joined. That extension maps to a
- * ServiceTitan employee. An extension that is not in the map is not a person
- * we can name, so the call falls back to `leadCall.agent` — the same fallback
- * as when no talker leg qualified. Outbound stays the ServiceTitan agent when
- * one is set, otherwise `createdBy` (the field ServiceTitan fills on outbound).
+ * A Booked or Unbooked row with a ServiceTitan agent credits that agent —
+ * the closer — even when someone else talked first. Every other disposition,
+ * and any row with no agent (Abandoned with nobody on it), credits the
+ * RingCentral talker when that extension or roster id is known. An extension
+ * that is not in the map falls back to `leadCall.agent`, the same as when no
+ * talker leg qualified. Outbound stays the ServiceTitan agent when one is
+ * set, otherwise `createdBy` (the field ServiceTitan fills on outbound).
  */
 function volumeAgentId(call) {
   if (isInbound(call)) {
+    if (call?._rc?.duplicate) return null;
+    const type = CALL.type(call);
+    const agent = numId(CALL.agentId(call));
+    if (agent != null && (type === CALL_TYPE.BOOKED || type === CALL_TYPE.UNBOOKED)) {
+      return agent;
+    }
     const ext = call?._rc?.talkerExt;
     if (ext != null && String(ext).trim() !== '') {
       const mapped = numId(rcExtensionEmployeeId(ext));
       if (mapped != null) return mapped;
     }
-    return numId(CALL.agentId(call));
+    const talkerId = numId(call?._rc?.talkerId);
+    if (talkerId != null) return talkerId;
+    return agent;
   }
   const agent = numId(CALL.agentId(call));
   if (agent != null) return agent;
@@ -296,12 +305,13 @@ export function splitInboundHours(calls, {
 
 /**
  * Today's external phone calls for the People columns.
- * Inbound: answered (RingCentral Accepted when the log is joined, otherwise
- * an agent and a disposition other than Abandoned), credited to the
- * RingCentral talker when that extension is mapped, otherwise the
- * ServiceTitan agent. Missed, voicemail, and overflow that nobody here took
- * are out. A call with neither a mapped talker nor an agent is credited to
- * nobody.
+ * Inbound: a person actually took the call (a real RingCentral user leg when
+ * the log is joined — not the menu, queue, voicemail, or a callback — otherwise
+ * an agent and a disposition other than Abandoned). Booked and Unbooked credit
+ * the ServiceTitan agent. Other rows credit the RingCentral talker when that
+ * person is known, otherwise the ServiceTitan agent. Missed, voicemail, menu
+ * hang-ups, callback requests, and overflow that nobody here took are out.
+ * A call with neither a mapped talker nor an agent is credited to nobody.
  * Outbound: every external call placed, connected or not.
  * Extension-to-extension calls are out of both. The window is the board's
  * local day, not the business-hours filter on the inbound-in-hours tile.

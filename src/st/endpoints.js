@@ -91,7 +91,8 @@ export const JOB = {
  * `createdBy` is populated on OUTBOUND calls only (0 of 46 inbound carried it).
  * ServiceTitan's inbound agent is `leadCall.agent`. Abandoned calls often have
  * no agent — that is not proof nobody picked up. The board credits the
- * RingCentral talker when the joined log has one (see callClass.js).
+ * ServiceTitan agent on Booked and Unbooked rows, and the RingCentral talker
+ * otherwise (see callClass.js and volumeAgentId in leads.js).
  */
 export const CALL = {
   inner: (c) => c?.leadCall ?? {},

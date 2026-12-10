@@ -1,6 +1,6 @@
 import { CALL } from '../st/endpoints.js';
 import { classifyCall, summarizeRc } from './callClass.js';
-import { matchCall } from '../rc/match.js';
+import { assignRcSessions } from '../rc/match.js';
 import * as R from './rules.js';
 
 /**
@@ -10,11 +10,31 @@ import * as R from './rules.js';
  * this call simply did not join — classifyCall then falls back to the
  * ServiceTitan row (agent present, or Abandoned with nobody on it).
  */
-export function annotateInbound(raw, index, overflow) {
+const NOT_A_CALL = {
+  answered: false,
+  missed: false,
+  broadly: false,
+  matched: false,
+  duplicate: true,
+  answeredNoDisposition: false,
+  talkerExt: null,
+  talkerId: null,
+};
+
+export function annotateInbound(raw, index, overflow, employees = null) {
+  const { byCall, duplicates } = index
+    ? assignRcSessions(raw, index)
+    : { byCall: null, duplicates: new Set() };
   for (const call of raw ?? []) {
     if (!R.isInbound(call)) continue;
-    const hits = index ? matchCall(call, index) : null;
-    const summary = hits?.length ? summarizeRc(hits, overflow) : null;
+    // The shorter ServiceTitan row of one pickup. Crediting it again is how
+    // one RingCentral session landed on two rows.
+    if (duplicates.has(call)) {
+      call._rc = { ...NOT_A_CALL };
+      continue;
+    }
+    const hits = byCall ? byCall.get(call) : null;
+    const summary = hits?.length ? summarizeRc(hits, overflow, employees) : null;
     call._rc = classifyCall(call, summary);
   }
   return raw;

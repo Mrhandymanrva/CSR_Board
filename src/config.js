@@ -125,6 +125,108 @@ export function rcExtensionEmployeeId(ext) {
   return id == null ? null : id;
 }
 
+/** Extension for a ServiceTitan employee, or null when the active map has none. */
+export function rcEmployeeExtension(employeeId) {
+  const want = Number(employeeId);
+  if (!Number.isFinite(want)) return null;
+  for (const [ext, id] of Object.entries(rcExtToEmployeeMap())) {
+    if (Number(id) === want) return ext;
+  }
+  return null;
+}
+
+/* Names RingCentral puts on a forwarded or Ring Directly leg, which often
+   has no extension number. These are display names, not secrets. An override
+   of RC_EXT_TO_EMPLOYEE_IDS still wins: an alias is used only when that
+   extension is in the active map. The live employee roster is preferred
+   when the poller has one — see rcPartyIdentity. */
+const DEFAULT_RC_NAME_TO_EXT = Object.freeze([
+  ['briana logan', '109'],
+  ['cherie mckesson', '103'],
+  ['cheri mckesson', '103'],
+  ['kris ranario', '110'],
+  ['rick jones', '107'],
+  ['rick j', '107'],
+  ['tanisha kane', '105'],
+  ['tanisha', '105'],
+  ['tiffany jones', '108'],
+  ['tiffany j', '108'],
+  ['amy williams', '102'],
+  ['amy w', '102'],
+  ['carli hagenbuch', '104'],
+  ['carli h', '104'],
+  ['paul maskarino', '114'],
+  ['claire yu', '113'],
+  ['ivie villagracia', '115'],
+  ['lyra montano', '111'],
+]);
+
+export function normPersonName(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+/** 0 exact, 1 same person with a spelling or middle-name difference, else null. */
+function personNameRank(a, b) {
+  if (!a || !b) return null;
+  if (a === b) return 0;
+  const ta = a.split(' ');
+  const tb = b.split(' ');
+  if (ta.length < 2 || tb.length < 2) return null;
+  if (ta[ta.length - 1] !== tb[tb.length - 1]) return null;
+  const fa = ta[0];
+  const fb = tb[0];
+  if (fa === fb) return 1;
+  const shorter = fa.length <= fb.length ? fa : fb;
+  const longer = fa.length <= fb.length ? fb : fa;
+  if (shorter.length >= 4 && longer.startsWith(shorter)) return 1;
+  return null;
+}
+
+function eachEmployee(employees) {
+  if (!employees) return [];
+  if (typeof employees.values === 'function') return [...employees.values()];
+  if (Array.isArray(employees)) return employees;
+  return Object.values(employees);
+}
+
+/**
+ * Who a RingCentral party name refers to.
+ * Roster first (employee name → id, then the extension map), then the
+ * built-in aliases. Returns `{ employeeId, ext }` or null. `ext` is null
+ * when the person is on the roster but not in the extension map.
+ */
+export function rcPartyIdentity(name, employees = null) {
+  const n = normPersonName(name);
+  if (!n) return null;
+
+  let best = null;
+  for (const emp of eachEmployee(employees)) {
+    const id = Number(emp?.id);
+    const rank = personNameRank(n, normPersonName(emp?.name));
+    if (!Number.isFinite(id) || rank == null) continue;
+    const ext = rcEmployeeExtension(id);
+    if (!best || rank < best.rank || (rank === best.rank && ext && !best.ext)) {
+      best = { employeeId: id, ext, rank };
+    }
+  }
+  if (best) return { employeeId: best.employeeId, ext: best.ext };
+
+  let alias = null;
+  for (const [known, ext] of DEFAULT_RC_NAME_TO_EXT) {
+    const rank = personNameRank(n, known);
+    if (rank == null) continue;
+    const employeeId = rcExtensionEmployeeId(ext);
+    if (employeeId == null) continue;
+    if (!alias || rank < alias.rank) alias = { employeeId, ext, rank };
+  }
+  if (!alias) return null;
+  return { employeeId: alias.employeeId, ext: alias.ext };
+}
+
 /* Client coordinators share one People row: Claire, Ivie, and Paul.
    Lyra is not part of the sales call flow; she is on the Other staff row.
    CC_COORDINATOR_EMPLOYEE_IDS replaces the whole list when set
