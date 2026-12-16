@@ -70,9 +70,11 @@
   .ptitle .note{color:var(--ink-3);letter-spacing:.04em;text-transform:none;font-size:16px;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
-  /* People lead table: name + 9 metrics. Same panel width as before.
-     Leads and Booked are wide enough for the "not jobs" subhead. */
-  .gridL{display:grid;grid-template-columns:minmax(140px,1.2fr) 68px 78px 118px 108px 104px 112px 74px 86px 68px;align-items:center;column-gap:3px}
+  /* People lead table: name + 11 metrics. Same panel width as before.
+     Est. booked and No cust. sit beside the 30-day rate. Leads and Booked
+     stay wide enough for the "not jobs" subhead. */
+  .gridL{display:grid;grid-template-columns:minmax(180px,1.15fr) 58px 70px 104px 96px 92px 112px 96px 68px 68px 78px 72px;align-items:center;column-gap:3px}
+  .gridL > *{min-width:0}
   .lbhead{font-family:var(--cond);font-size:15px;letter-spacing:.08em;text-transform:uppercase;
     color:var(--ink-3);padding:10px 0 8px;border-bottom:1px solid var(--edge);font-weight:500}
   .lbhead div:nth-child(n+2){text-align:center;line-height:1.15}
@@ -192,7 +194,7 @@
   .card .nm{font-size:42px}
   .cardbig{font-family:var(--cond);font-weight:700;font-size:118px;line-height:.86;margin-top:8px;font-variant-numeric:tabular-nums}
   .cardbig small{font-size:46px;color:var(--ink-3);font-weight:600}
-  .cardmeta{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;background:var(--edge);margin-top:auto}
+  .cardmeta{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;background:var(--edge);margin-top:auto}
   .cm{background:var(--panel-2);padding:10px 12px}
   .cm .lbl{font-family:var(--cond);font-size:15px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
   .cm .v{font-family:var(--cond);font-weight:600;font-size:32px;line-height:1.05;font-variant-numeric:tabular-nums}
@@ -236,7 +238,7 @@
     <div class="col">
       <div class="panel" style="flex:1">
         <div class="ptitle">People <span class="rule"></span>
-          <span class="note" id="peopleNote">Leads start from Booked or Unbooked calls only, one customer over 30 days. Booked is leads, not jobs. Closing % is still settling.</span></div>
+          <span class="note" id="peopleNote">Booked or Unbooked calls only. A real job within 30 days converts; estimates are separate. No-customer leads stay in the rate.</span></div>
         <div class="gridL lbhead">
           <div>CSR</div>
           <div>Inbound</div>
@@ -245,6 +247,8 @@
           <div>Booked<span class="subh">leads, not jobs</span></div>
           <div>Closing %<span class="subh">today · settling</span></div>
           <div>30-day conv. %<span class="subh">trailing 30 days</span></div>
+          <div>Est. booked<span class="subh">30 days</span></div>
+          <div>No cust.<span class="subh">30 days</span></div>
           <div>Unbooked</div>
           <div>Jobs booked</div>
           <div>Estimates</div>
@@ -391,7 +395,7 @@ function render(){
   const note=$('peopleNote');
   if(note) note.textContent = D.leadsReady===false
     ? 'Lead history is loading. Jobs booked are live. Booked is leads, not jobs.'
-    : 'Leads start from Booked or Unbooked calls only, one customer over 30 days. Booked is leads, not jobs. Closing % is still settling.';
+    : 'Booked or Unbooked calls only. A real job within 30 days converts; estimates are separate. No-customer leads stay in the rate.';
   const ranked=D.csrs||[];
   const coord=D.coordinators||null;
   const staff=D.otherStaff||null;
@@ -418,6 +422,8 @@ function render(){
       <div class="num">${dash(c.bookedLeads)}</div>
       ${pctCell(c.closingPct,'settling')}
       ${pctCell(c.trailPct,trailSub(c,kind))}
+      <div class="num ${c.estimateBooked?'warn':'dim'}">${dash(c.estimateBooked)}</div>
+      <div class="num ${c.noCustomer?'warn':'dim'}">${dash(c.noCustomer)}</div>
       <div class="num dim">${dash(c.unbooked)}</div>
       <div class="num work">${c.booked??0}</div>
       <div class="num dim">${c.est??0}</div></div>`;
@@ -499,8 +505,10 @@ function render(){
       <div class="cardmeta">
         <div class="cm"><div class="lbl">Booked leads</div><div class="v">${dash(c.bookedLeads)}</div></div>
         <div class="cm"><div class="lbl">Closing</div><div class="v">${c.closingPct==null?'\u2014':c.closingPct+'%'}</div></div>
+        <div class="cm"><div class="lbl">30-day</div><div class="v">${c.trailPct==null?'\u2014':c.trailPct+'%'}</div></div>
+        <div class="cm"><div class="lbl">Est. booked</div><div class="v">${dash(c.estimateBooked)}</div></div>
+        <div class="cm"><div class="lbl">No cust.</div><div class="v">${dash(c.noCustomer)}</div></div>
         <div class="cm"><div class="lbl">Jobs</div><div class="v">${c.booked??0}</div></div>
-        <div class="cm"><div class="lbl">Est.</div><div class="v" style="color:var(--ink-2)">${c.est??0}</div></div>
       </div></div>`).join('');
 
   document.documentElement.dataset.ready='1';

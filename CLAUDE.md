@@ -126,7 +126,8 @@ measured on, so change them there and nowhere else.
 | Estimates | Distinct `jobTypeId` values | Estimates are not immediately convertible revenue, and booking a free estimate is the easy way to inflate a booking rate |
 | Per-call booking rate | **DELETED 2026-07-29 — do not reinstate** | Intake-first business. See § What replaced booking rate |
 | CSR measurement | **People table: leads, closing %, jobs. No rank, no per-call rate, no target** | Owner-approved mockup D, 2026-11-12. Closing % is one lead per customer over 30 days (see `src/domain/leads.js`), not the deleted per-call rate |
-| CSR row contents | Inbound, outbound, leads, booked leads, closing % (today, still settling), trailing 30-day conversion, unbooked, jobs booked, estimates, plus a team total | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Lead owner is the person on the first call. Inbound and outbound are today's external phone calls: see below |
+| Lead converted | A non-canceled job for that customer, from 15 minutes before the first call through 30 days after, that is not an estimate type, a recall (`recallForId` other than 0), or no-charge (`noCharge`). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing % |
+| CSR row contents | Inbound, outbound, leads, booked leads, closing % (today, still settling), trailing 30-day conversion, estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates, plus a team total | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Lead owner is the person on the first call. Inbound and outbound are today's external phone calls: see below |
 | CSR row order | **Alphabetical**, from the server | Sorting by any metric is a ranking. Stable order also lets someone find their own line from across the room |
 | Hidden from the grid | `CSR_HIDE_EMPLOYEE_IDS` drops them from People rows. Team totals still include their leads and jobs | Empty by default. If the roster is pinned, the id has to stay in `CSR_EMPLOYEE_IDS` or it is not counted |
 | Missed calls | "Missed", never "lost". With RingCentral unset, ServiceTitan `Abandoned` is still the miss. With it set, a call is missed when nobody here talked: no real user leg, including a hang-up in the IVR and a callback request | A person who talked and left Abandoned in ServiceTitan is "answered, no disposition", not a miss. The menu, queue, voicemail, and callback are not a person. In-hours forwards to Broadly / old Nonstop are "sent to Broadly". After hours stay off the demand tiles |
@@ -153,9 +154,13 @@ The short version, and the part that generalises:
 - **Intake converts late.** Missed and unbooked callers came back days later. A
   same-day rate scores correct behaviour as failure.
 - So conversion on this board is measured at the **customer level over a trailing
-  window**, where delayed booking is visible. The People table is that measure
-  (closing % today, still settling, and a trailing 30-day rate). The per-call
-  rate stays deleted, and nobody is ranked.
+  30-day window**, where delayed booking is visible. As of 2026-12-16 a lead
+  converts only when a real job exists in that window: not canceled, not an
+  estimate, not a recall or a no-charge visit, and not a job that clearly
+  predates the call. The People table is that measure (closing % today, still
+  settling, and a trailing 30-day rate, with estimate-only leads and
+  no-customer leads counted beside it). The per-call rate stays deleted, and
+  nobody is ranked.
 
 **If you are deploying this for a different franchise, re-run the analysis before
 trusting any of it.** A more dispatch-first operation may genuinely close on the
@@ -278,7 +283,9 @@ being readable at distance; split the board by location instead. `CSR_HIDE_EMPLO
 removes people from that grid without removing them from the team total. The row
 budget is the visible roster only.
 
-The People grid is the CSR name plus eight metrics (leads, booked, closing %,
-30-day conversion, unbooked, not a lead, jobs booked, estimates). That is the
-layout approved with mockup D. The right-hand panels and the footer chips are
-unchanged; do not steal height from them to fit another People column.
+The People grid is the CSR name plus the lead metrics: inbound, outbound,
+leads, booked, closing %, 30-day conversion, estimate-booked leads,
+no-customer leads, unbooked, jobs booked, estimates. Estimate-booked and
+no-customer were added 2026-12-16 in the width of this panel. The right-hand
+panels and the footer chips are unchanged; do not steal height from them to
+fit another People column.

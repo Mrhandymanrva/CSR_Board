@@ -7,31 +7,47 @@ import {
 } from './rules.js';
 
 /**
- * Lead episodes — Command Center's rules (server/data/leads.ts).
+ * Lead episodes — what the People table calls a conversion.
  *
- * The Command Center repo is private and was not readable from this
- * environment. The rules below are the ones that file implements, as recorded
- * in the 12 Nov 2026 investigation (which read that source):
+ * A lead is an episode, not a call. Decided with Mason, 2026-12-16, after
+ * the conversion audit: the old rule trusted a Booked disposition and any
+ * live job, including estimates, and it looked two hours back before the
+ * first call. That counted canceled-only leads and estimate visits as won.
  *
- *   - A lead is an episode, not a call. Every Booked or Unbooked call, inbound
- *     or outbound, for the same customer — or the same phone when no customer
- *     is known — within 30 days of the FIRST such call, is one lead.
- *   - NotLead and Excused are not leads.
- *   - Booked (closed) if any call in the window is Booked, OR a non-cancelled
- *     job for that customer is created within 30 days of the first call. A job
- *     up to two hours before the first call still counts.
+ *   - Every Booked or Unbooked call, inbound or outbound, for the same
+ *     customer — or the same phone when no customer is known — within 30
+ *     days of the FIRST such call, is one lead. NotLead and Excused are not.
  *   - Owner is the person on the first call, not whoever later books and not
  *     the job's createdById.
- *   - Closing % = booked / leads. A lead with no customer whose 30 days have
- *     passed drops out of the denominator only. Leads still inside 30 days are
- *     pending and stay in the rate.
+ *   - Converted only when a real job for that customer is created from 15
+ *     minutes before the first call through 30 days after it. A real job is
+ *     not canceled, not an estimate type, not a recall, and not no-charge.
+ *     The Booked disposition does not convert a lead on its own.
+ *   - Estimate-only: not converted, and a non-canceled estimate job falls in
+ *     that same window. Counted beside the 30-day rate, not inside it.
+ *   - No ServiceTitan customer: the lead can never match a job, so it does
+ *     not convert. It stays in the denominator and is counted on the row.
+ *   - Closing % today and the trailing 30-day rate use that same converted
+ *     flag.
  *
  * Jobs booked on the People table are NOT this. They are non-cancelled jobs
  * created that day by job.createdById — the board's existing attribution.
  */
 
 export const LEAD_WINDOW_MS = 30 * 86400000;
-export const JOB_GRACE_MS = 2 * 3600 * 1000;
+/**
+ * How early a job may be and still belong to this lead.
+ *
+ * `receivedOn` is when the call arrived, so a job typed during the call
+ * lands after it and needs no look-behind. The grace is only for a job
+ * ServiceTitan stamped a little earlier: clock skew, or the job saved
+ * before the call record. Fifteen minutes covers that. Two hours, the old
+ * value, also covered a job from earlier the same morning, which is a
+ * different piece of work and does not convert this lead. The Dec 16 audit
+ * found no trailing lead closed only by a job created before the call, so
+ * narrowing the grace does not move that day's rates by itself.
+ */
+export const JOB_GRACE_MS = 15 * 60 * 1000;
 
 export function isLeadCall(call) {
   const t = CALL.type(call);
@@ -40,6 +56,29 @@ export function isLeadCall(call) {
 
 export function isNotLeadCall(call) {
   return CALL.type(call) === CALL_TYPE.NOT_LEAD;
+}
+
+/**
+ * How a live job counts toward a lead. Canceled jobs never get here.
+ *
+ *   recall    — `recallForId` is a real id. A return visit on a previous job.
+ *               `0` is not a recall: ServiceTitan uses 0 as an empty id.
+ *   estimate  — job type is in ESTIMATE_JOB_TYPE_IDS, including a no-charge
+ *               estimate appointment. A recall whose type is Estimate stays
+ *               a recall: it is not a new estimate booking.
+ *   noCharge  — `noCharge === true` on any other type. Warranty / no-charge
+ *               work, the same flag the tech board already trusts.
+ *   work      — the only kind that converts a lead.
+ *
+ * Absent flags count as work. A job we cannot identify as recall, warranty,
+ * or estimate is still a conversion; we do not drop it on a missing field.
+ */
+export function leadJobKind(job) {
+  const recall = job?.recallForId;
+  if (recall != null && recall !== 0 && recall !== '0') return 'recall';
+  if (isEstimate(job)) return 'estimate';
+  if (job?.noCharge === true) return 'noCharge';
+  return 'work';
 }
 
 /** Inbound agent, otherwise the outbound createdBy. Same join the poller used. */
@@ -76,7 +115,7 @@ function leadKey(call, phoneToCustomer) {
 
 /**
  * @returns episodes sorted by first call. Each has ownerId, customerId, booked,
- *   inDenominator, pending, noCustomerExpired, firstAt, calls.
+ *   estimateOnly, noCustomer, inDenominator, pending, firstAt, calls.
  */
 export function buildEpisodes(calls, jobs, now = Date.now()) {
   const eligible = [];
@@ -108,7 +147,12 @@ export function buildEpisodes(calls, jobs, now = Date.now()) {
     const t = Date.parse(job.createdOn ?? '');
     if (!Number.isFinite(t)) continue;
     if (!jobsByCustomer.has(cust)) jobsByCustomer.set(cust, []);
-    jobsByCustomer.get(cust).push({ t, createdById: numId(job.createdById), id: job.id });
+    jobsByCustomer.get(cust).push({
+      t,
+      createdById: numId(job.createdById),
+      id: job.id,
+      kind: leadJobKind(job),
+    });
   }
 
   const episodes = [];
@@ -124,14 +168,12 @@ export function buildEpisodes(calls, jobs, now = Date.now()) {
           calls: [],
           ownerId: numId(callAgentId(call)),
           customerId: numId(CALL.customerId(call)) ?? (key.startsWith('c:') ? numId(key.slice(2)) : null),
-          bookedCall: false,
         };
         episodes.push(current);
       }
       current.calls.push(call);
       const cust = numId(CALL.customerId(call));
       if (current.customerId == null && cust != null) current.customerId = cust;
-      if (CALL.type(call) === CALL_TYPE.BOOKED) current.bookedCall = true;
     }
   }
 
@@ -139,16 +181,22 @@ export function buildEpisodes(calls, jobs, now = Date.now()) {
     const custJobs = ep.customerId != null ? (jobsByCustomer.get(ep.customerId) ?? []) : [];
     const windowStart = ep.firstAt - JOB_GRACE_MS;
     const windowEnd = ep.firstAt + LEAD_WINDOW_MS;
-    const closing = custJobs.filter((j) => j.t >= windowStart && j.t <= windowEnd);
-    ep.bookedByJob = closing.length > 0;
-    ep.booked = ep.bookedCall || ep.bookedByJob;
-    ep.bookedForOthers = closing
+    const inWindow = custJobs.filter((j) => j.t >= windowStart && j.t <= windowEnd);
+    const converting = inWindow.filter((j) => j.kind === 'work');
+    ep.bookedByJob = converting.length > 0;
+    /* Disposition is not a conversion. A Booked call whose only job was
+       canceled, or that never produced a job, stays open. */
+    ep.booked = ep.bookedByJob;
+    ep.estimateOnly = !ep.booked && inWindow.some((j) => j.kind === 'estimate');
+    ep.bookedForOthers = converting
       .map((j) => j.createdById)
       .filter((id) => id != null && id !== ep.ownerId);
-    const expired = now - ep.firstAt >= LEAD_WINDOW_MS;
-    ep.pending = !expired;
-    ep.noCustomerExpired = ep.customerId == null && expired && !ep.booked;
-    ep.inDenominator = !ep.noCustomerExpired;
+    ep.noCustomer = ep.customerId == null;
+    ep.pending = now - ep.firstAt < LEAD_WINDOW_MS;
+    /* No-customer leads stay in the rate after the window too. Dropping
+       them would hide the reason a percentage is low: they can never match
+       a job, and the row shows that count beside the rate. */
+    ep.inDenominator = true;
     ep.unbooked = !ep.booked;
   }
 
@@ -174,6 +222,8 @@ function blank(id) {
     rateBooked: 0,
     trailLeads: 0,
     trailBooked: 0,
+    estimateBooked: 0,
+    noCustomer: 0,
     booked: 0,
     est: 0,
   };
@@ -404,6 +454,8 @@ export function buildPeopleRows({
       if (!ep.inDenominator) continue;
       row.trailLeads++;
       if (ep.booked) row.trailBooked++;
+      if (ep.estimateOnly) row.estimateBooked++;
+      if (ep.noCustomer) row.noCustomer++;
     }
   }
 
@@ -447,6 +499,8 @@ export function buildPeopleRows({
       trailPct: leadsReady ? pctRounded(r.trailBooked, r.trailLeads) : null,
       trailBooked: leadsReady ? r.trailBooked : null,
       trailLeads: leadsReady ? r.trailLeads : null,
+      estimateBooked: leadsReady ? r.estimateBooked : null,
+      noCustomer: leadsReady ? r.noCustomer : null,
       rateBooked: leadsReady ? r.rateBooked : null,
       rateLeads: leadsReady ? r.rateLeads : null,
       booked: r.booked,
@@ -471,6 +525,7 @@ export function buildPeopleRows({
     inbound: 0, outbound: 0,
     leads: 0, bookedLeads: 0, unbooked: 0, notLead: 0, booked: 0, est: 0,
     rateLeads: 0, rateBooked: 0, trailLeads: 0, trailBooked: 0,
+    estimateBooked: 0, noCustomer: 0,
   };
   for (const r of accumulated) {
     team.inbound += r.inbound || 0;
@@ -486,6 +541,8 @@ export function buildPeopleRows({
     team.rateBooked += r.rateBooked || 0;
     team.trailLeads += r.trailLeads || 0;
     team.trailBooked += r.trailBooked || 0;
+    team.estimateBooked += r.estimateBooked || 0;
+    team.noCustomer += r.noCustomer || 0;
   }
 
   return {
@@ -506,6 +563,8 @@ export function buildPeopleRows({
       trailPct: leadsReady ? pctRounded(team.trailBooked, team.trailLeads) : null,
       trailBooked: leadsReady ? team.trailBooked : null,
       trailLeads: leadsReady ? team.trailLeads : null,
+      estimateBooked: leadsReady ? team.estimateBooked : null,
+      noCustomer: leadsReady ? team.noCustomer : null,
     },
   };
 }
