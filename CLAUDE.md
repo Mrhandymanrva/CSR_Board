@@ -104,10 +104,13 @@ de-duplicates concurrent refreshes. Don't add a second token path.
 constraint that matters is pagination depth, not frequency — `stGetAll` caps at
 25 pages to stop a bad filter turning into an unbounded crawl. The 60-day lead
 corpus is the exception: it asks for up to 40 pages, once an hour, not every minute.
-Booking phones are the other exception. `/bookings/{id}/contacts` runs only for
-a booking whose CRM lead has no customer, cached by booking id, and only the
-ids missing from that cache are fetched on the next hour. Do not refetch the
-whole set on the 60-second poll.
+Booking phones and customer phones are the other exception.
+`/bookings/{id}/contacts` runs for every booking, and
+`/customers/{id}/contacts` runs for each CRM lead's customer. Both are
+cached by id, and only the ids missing from that cache are fetched on the
+next hour. Do not refetch the whole set on the 60-second poll. A callback
+with no customer is matched on those phones. Customer `mergedToId` is
+followed when the episode key is chosen.
 
 **RingCentral is optional and server-side.** `CC_RC_LOG_URL` + `CC_RC_LOG_KEY`, or
 else `RC_CLIENT_ID` + `RC_CLIENT_SECRET` + `RC_JWT`. Unset means ServiceTitan-only
@@ -130,7 +133,7 @@ measured on, so change them there and nowhere else.
 | Estimates | Distinct `jobTypeId` values | Estimates are not immediately convertible revenue, and booking a free estimate is the easy way to inflate a booking rate |
 | Per-call booking rate | **DELETED 2026-07-29 — do not reinstate** | Intake-first business. See § What replaced booking rate |
 | CSR measurement | **People table: leads, closing %, jobs. No rank, no per-call rate, no target** | Owner-approved mockup D, 2026-11-12. Closing % is one lead per customer over 30 days (see `src/domain/leads.js`), not the deleted per-call rate |
-| What a lead is | One customer who asked for new work. Starts at an inbound Booked/Unbooked call, or at a trigger (ServiceTitan booking, CRM lead, or inbound Abandoned call) that a CSR works within 7 days. The clock starts when the customer reached out. An outbound call counts as that work only at 30 seconds or more. Excused with no reason, Inquiry Only, and a cold outbound call are not leads. A customer with an open job, or an estimate still Open from the last 30 days, is not a new lead | Mason, 2026-12-17. Thresholds live in `src/config.js` (`LEAD_TRIGGER_LOOKBACK_DAYS`, `LEAD_OUTBOUND_MIN_SECS`, `LEAD_OWNER`, and the three count flags). See `src/domain/leads.js` |
+| What a lead is | One customer who asked for new work. Starts at an inbound or outbound Booked/Unbooked call, or at a trigger (ServiceTitan booking, CRM lead, or inbound Abandoned call) that a CSR works within 7 days. An inbound call with a trigger in that window starts when the customer reached out. Any other outbound call counts as that work only at 30 seconds or more, and only after a trigger. Excused with no reason, Inquiry Only, and a cold outbound call that is not Booked or Unbooked are not leads. A customer with an open job, or an estimate still Open from the last 30 days, is not a new lead. The customer key follows `mergedToId` | Mason, 2026-12-17. Thresholds live in `src/config.js` (`LEAD_TRIGGER_LOOKBACK_DAYS`, `LEAD_OUTBOUND_MIN_SECS`, `LEAD_OWNER`, and the three count flags). See `src/domain/leads.js` |
 | Lead owner | Whoever created the first non-canceled work job in the 30-day window. An estimate-only lead belongs to whoever created that estimate job. An unconverted lead stays with the first CSR who talked: the agent on the inbound lead call, or the caller on the outbound follow-up. In/Out is that first touch. Client Coordinators keep their row | Mason, 2026-12-17, option A2. `LEAD_OWNER=first` is the previous rule |
 | Lead converted | A non-canceled job for that customer, from 15 minutes before the lead start through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used, and an invoice of $0 is not a substitute | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing %. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out |
 | Unworked online leads | Team figure. Bookings in the trailing 30 days with no CSR follow-up from 1 day before the booking through 7 days after, one customer each. A booking with no phone and no customer is not in the count | Mason, 2026-12-17. About 1 in 4 electronic leads was getting no call |
@@ -214,11 +217,13 @@ notice and try to make them consistent. Don't.
 | | Scope | Why |
 |---|---|---|
 | **Demand** — KPI strip: calls in hours, reached a person, missed | Inbound, in business hours | Measures how reachable we were and who we missed. Out-of-hours calls are not a service failure — nobody is there |
-| **Leads** — People table | One customer who asked for new work, over 30 days, any hour. Inbound Booked/Unbooked, or a booking / CRM lead / missed call that a CSR worked within 7 days | A callback is the same lead. NotLead, Excused, Inquiry Only, and a cold outbound call are not leads. This is not the demand tally and not a per-call rate |
+| **Leads** — People table | One customer who asked for new work, over 30 days, any hour. Inbound or outbound Booked/Unbooked, or a booking / CRM lead / missed call that a CSR worked within 7 days | A callback is the same lead. NotLead, Excused, Inquiry Only, and a cold outbound call that is not Booked or Unbooked are not leads. This is not the demand tally and not a per-call rate |
 
-An outbound call belongs in a lead when it works a trigger: a booking, a CRM
-lead, or a missed call in the prior 7 days, and the call lasted at least 30
-seconds. A cold outbound call does not. Outbound still never enters the
+An outbound Booked or Unbooked call is a lead on its own. Any other outbound
+call belongs in a lead when it works a trigger: a booking, a CRM lead, or a
+missed call in the prior 7 days, and the call lasted at least 30 seconds.
+A no-customer callback joins the customer when its phone matches the booking
+contact or the customer's own contacts. Outbound still never enters the
 demand tiles. Jobs booked (`createdById`) are a third number: one lead can
 book several jobs. The lead's owner is whoever created the first converting
 job, which is often that same person and is not the same count as jobs booked

@@ -10,7 +10,7 @@ import {
   unworkedOnlineLeads,
   buildLeadModel,
 } from '../src/domain/leads.js';
-import { bookingIdsNeedingContacts } from '../src/poll/index.js';
+import { bookingIdsNeedingContacts, customerIdsNeedingContacts } from '../src/poll/index.js';
 
 const HOUR = 3600_000;
 const DAY = 86400000;
@@ -935,7 +935,7 @@ test('an outbound call under 30 seconds does not work a trigger', () => {
   const episodes = buildEpisodes([
     call({ type: 'Abandoned', at: T0, from: '8045559002', customer: 901 }),
     call({
-      type: 'Booked', at: T0 + HOUR, agent: 1, customer: 901,
+      type: 'Excused', at: T0 + HOUR, agent: 1, customer: 901,
       outbound: true, to: '8045559002', duration: '00:00:29',
     }),
   ], [
@@ -946,7 +946,7 @@ test('an outbound call under 30 seconds does not work a trigger', () => {
   const worked = buildEpisodes([
     call({ type: 'Abandoned', at: T0, from: '8045559003', customer: 902 }),
     call({
-      type: 'Booked', at: T0 + HOUR, agent: 1, customer: 902,
+      type: 'Excused', at: T0 + HOUR, agent: 1, customer: 902,
       outbound: true, to: '8045559003', duration: '00:00:30',
     }),
   ], [
@@ -957,10 +957,10 @@ test('an outbound call under 30 seconds does not work a trigger', () => {
   assert.equal(worked[0].ownerId, 1);
 });
 
-test('an outbound call with no trigger is not a lead, including one that books a job', () => {
+test('a cold outbound that is not Booked or Unbooked is not a lead', () => {
   const cold = buildEpisodes([
     call({
-      type: 'Booked', at: T0, agent: 1, customer: 910,
+      type: 'Excused', at: T0, agent: 1, customer: 910,
       outbound: true, to: '8045559100',
     }),
   ], [
@@ -973,7 +973,7 @@ test('an outbound call with no trigger is not a lead, including one that books a
   try {
     const counted = buildEpisodes([
       call({
-        type: 'Unbooked', at: T0, agent: 1, customer: 911,
+        type: 'Excused', at: T0, agent: 1, customer: 911,
         outbound: true, to: '8045559101',
       }),
     ], [], T0);
@@ -984,6 +984,33 @@ test('an outbound call with no trigger is not a lead, including one that books a
   } finally {
     cfg.rules.leadCountUntriggeredOutbound = prev;
   }
+});
+
+test('an outbound Booked or Unbooked call starts a lead without a trigger', () => {
+  const [ep] = buildEpisodes([
+    call({
+      type: 'Booked', at: T0, agent: 1, customer: 320732218,
+      outbound: true, to: '8045559137',
+    }),
+  ], [
+    job({ at: T0 + HOUR, by: 2, customer: 320732218, id: 147137 }),
+  ], T0 + HOUR);
+  assert.equal(ep.channel, 'out');
+  assert.equal(ep.firstAt, T0);
+  assert.equal(ep.firstTouchOwnerId, 1);
+  assert.equal(ep.booked, true);
+  assert.equal(ep.ownerId, 2);
+
+  const dated = buildEpisodes([
+    call({ type: 'Abandoned', at: T0, customer: 88, from: '8045550088' }),
+    call({
+      type: 'Unbooked', at: T0 + 2 * DAY, agent: 1, customer: 88,
+      outbound: true, to: '8045550088',
+    }),
+  ], [], T0 + 2 * DAY);
+  assert.equal(dated.length, 1);
+  assert.equal(dated[0].firstAt, T0);
+  assert.equal(dated[0].channel, 'out');
 });
 
 test('Excused with no reason and Inquiry Only are not leads', () => {
@@ -1072,7 +1099,9 @@ test('a booking followed by a callback starts at the booking, and day 8 does not
     bookings: [booking({ at: T0, id: 502 })],
     crmLeads: [crmLead({ at: T0, customer: 941, bookingId: 502 })],
   });
-  assert.equal(late.length, 0);
+  assert.equal(late.length, 1);
+  assert.equal(late[0].firstAt, T0 + 8 * DAY);
+  assert.equal(late[0].channel, 'out');
 });
 
 test('the same customer inside 30 days is one lead, and the booker owns a converted one', () => {
@@ -1172,14 +1201,74 @@ test('unworked online leads are bookings with no follow-up, one customer each', 
   assert.equal(team.unworkedElectronic, 0);
 });
 
-test('booking contact fetches skip a CRM customer and anything already cached', () => {
+test('booking contact fetches include a CRM customer and skip the cache', () => {
   const bookings = [
     { id: 1 }, { id: 2 }, { id: 3 }, { id: 0 },
   ];
-  const leads = [
-    { bookingId: 1, customerId: 50 },
-    { bookingId: 2, customerId: null },
-  ];
-  assert.deepEqual(bookingIdsNeedingContacts(bookings, leads, new Set([3])), [2]);
-  assert.deepEqual(bookingIdsNeedingContacts(bookings, leads, new Map([[3, '8045550100']])), [2]);
+  assert.deepEqual(bookingIdsNeedingContacts(bookings, new Set([3])), [1, 2]);
+  assert.deepEqual(bookingIdsNeedingContacts(bookings, new Map([[3, ['8045550100']]])), [1, 2]);
+  assert.deepEqual(customerIdsNeedingContacts([50, 50, 0, 51], new Set([50])), [51]);
+});
+
+test('a no-customer callback joins the customer through the booking phone or the customer phone', () => {
+  const callback = call({
+    type: 'Unbooked', at: T0 + 3 * HOUR, agent: 2,
+    outbound: true, to: '8045551212',
+  });
+  const model = buildLeadModel([callback], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 77, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 352364312, bookingId: 77 })],
+    bookingPhones: new Map([[77, ['8045551212']]]),
+  });
+  assert.equal(model.episodes.length, 1);
+  assert.equal(model.episodes[0].customerId, 352364312);
+  assert.equal(model.episodes[0].channel, 'out');
+  assert.equal(model.episodes[0].firstAt, T0);
+  assert.equal(model.episodes[0].firstTouchOwnerId, 2);
+  const unworked = unworkedOnlineLeads(model.bookingEvents, model.touchTimes, T0 - DAY, T0 + DAY);
+  assert.equal(unworked.count, 0);
+
+  const viaCustomer = buildLeadModel([
+    call({
+      type: 'Unbooked', at: T0 + HOUR, agent: 2,
+      outbound: true, to: '8045559999',
+    }),
+  ], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 79, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 50, bookingId: 79 })],
+    customerPhones: new Map([[50, ['8045559999']]]),
+  });
+  assert.equal(viaCustomer.episodes.length, 1);
+  assert.equal(viaCustomer.episodes[0].customerId, 50);
+  assert.equal(viaCustomer.episodes[0].firstAt, T0);
+
+  const split = buildLeadModel([
+    call({
+      type: 'Excused', at: T0 + 3 * HOUR, agent: 2,
+      outbound: true, to: '8045551212', duration: '00:02:00',
+    }),
+  ], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 78, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 352364312, bookingId: 78 })],
+  });
+  assert.equal(split.episodes.length, 0);
+  const still = unworkedOnlineLeads(split.bookingEvents, split.touchTimes, T0 - DAY, T0 + DAY);
+  assert.equal(still.count, 1);
+});
+
+test('merged customers are one episode, and the survivor owns the job', () => {
+  const [ep] = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 11, from: '8045550011' }),
+  ], [
+    job({ at: T0 + HOUR, by: 2, customer: 22 }),
+  ], T0 + HOUR, {
+    customers: [
+      { id: 11, mergedToId: 22 },
+      { id: 22, mergedToId: 33 },
+      { id: 33, mergedToId: 0 },
+    ],
+  });
+  assert.equal(ep.customerId, 33);
+  assert.equal(ep.booked, true);
+  assert.equal(ep.ownerId, 2);
 });

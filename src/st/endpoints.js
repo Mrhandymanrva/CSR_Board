@@ -41,10 +41,13 @@ export const EP = {
   // Bookings are the electronic inbox (Angi, Broadly voice, LSA, web).
   // CRM leads are the lead records those bookings and calls create.
   // Estimates are the open-estimate exclusion, not a conversion.
-  // Booking phones: GET bookings/{id}/contacts, and only when no CRM
-  // lead carries a customer. See poll/index.js.
+  // Phones: GET bookings/{id}/contacts for every booking, and
+  // GET customers/{id}/contacts for a CRM lead's customer. Both are
+  // cached by id. Customers carry mergedToId so a merged record and
+  // the survivor count as one customer. See poll/index.js.
   bookings: { module: 'crm', path: 'bookings' },
   crmLeads: { module: 'crm', path: 'leads' },
+  customers: { module: 'crm', path: 'customers' },
   estimates: { module: 'sales', path: 'estimates' },
 
   // ── Technician board ────────────────────────────────────────────

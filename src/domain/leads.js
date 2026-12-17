@@ -14,27 +14,29 @@ import {
  * decides whether the lead was won.
  *
  * A lead starts at the earliest of:
- *   (a) an inbound Booked or Unbooked call, or
+ *   (a) an inbound or outbound call marked Booked or Unbooked, or
  *   (b) a trigger followed within LEAD_TRIGGER_LOOKBACK_DAYS by a CSR
  *       touch. Triggers are a ServiceTitan booking, a CRM lead record,
  *       or an inbound Abandoned call. A touch is an outbound call of at
- *       least LEAD_OUTBOUND_MIN_SECS, or an inbound Booked/Unbooked call.
- * For (b) the clock starts when the customer reached out, not when we
- * called. The 30-day conversion window runs from that start.
+ *       least LEAD_OUTBOUND_MIN_SECS, or a Booked/Unbooked call.
+ * For (b), and for an inbound Booked/Unbooked call that has a trigger
+ * in that window, the clock starts when the customer reached out, not
+ * when we called. The 30-day conversion window runs from that start.
  *
  * Not a lead, unless the matching config flag is turned on:
  *   - NotLead and Excused, including "Inquiry Only" and Excused with no
  *     reason (LEAD_COUNT_INQUIRY_ONLY, LEAD_COUNT_EXCUSED_NOREASON).
- *   - An outbound call with no trigger in the lookback
- *     (LEAD_COUNT_UNTRIGGERED_OUTBOUND).
+ *   - An outbound call that is not Booked or Unbooked and has no
+ *     trigger in the lookback (LEAD_COUNT_UNTRIGGERED_OUTBOUND).
  *   - The customer already has an open job at the touch: created more
  *     than 15 minutes earlier, not canceled, not yet completed.
  *   - The customer has an estimate still Open, created in the prior 30
  *     days, not sold. That is follow-up on a lead already counted.
  *
- * The key is the ServiceTitan customer id, else the 10-digit phone (a
- * phone joins a customer when any call, CRM lead, or booking links them),
- * else the booking id. Touches and triggers within 30 days of the start
+ * The key is the ServiceTitan customer id after following mergedToId,
+ * else the 10-digit phone. A phone joins a customer when a call, the
+ * customer's own contacts, or a booking contact links them. A booking
+ * with neither is keyed by its id. Touches and triggers within 30 days of the start
  * belong to that one lead. The next lead for the same key waits until
  * day 30, and the open-job / open-estimate rules still apply.
  *
@@ -199,9 +201,24 @@ function inboundLeadTouch(call, rules) {
   return false;
 }
 
-/** Outbound calls work a lead only once they last long enough to be a conversation. */
+function isBookedOrUnbooked(call) {
+  const type = CALL.type(call);
+  return type === CALL_TYPE.BOOKED || type === CALL_TYPE.UNBOOKED;
+}
+
+/**
+ * Outbound Booked or Unbooked is a lead on its own, the same as inbound.
+ * It does not need a prior trigger and it does not need the 30-second
+ * minimum. That minimum is for every other outbound call, which only
+ * works a trigger.
+ */
+function outboundDirectLead(call) {
+  return isOutbound(call) && farPartyExternal(call) && isBookedOrUnbooked(call);
+}
+
+/** Other outbound calls work a lead only once they last long enough to be a conversation. */
 function outboundLeadTouch(call, rules) {
-  if (!isOutbound(call) || !farPartyExternal(call)) return false;
+  if (!isOutbound(call) || !farPartyExternal(call) || outboundDirectLead(call)) return false;
   const secs = CALL.durationSecs(call);
   return secs != null && secs >= rules.outboundMinSecs;
 }
@@ -211,12 +228,34 @@ function rememberPhone(map, phone, customerId) {
   map.set(phone, customerId);
 }
 
-function phoneFrom(bookingPhones, id) {
-  if (bookingPhones == null || id == null) return null;
-  if (typeof bookingPhones.get === 'function') {
-    return bookingPhones.get(id) ?? bookingPhones.get(String(id)) ?? null;
+function storedPhones(store, id) {
+  if (store == null || id == null) return [];
+  const raw = typeof store.get === 'function'
+    ? (store.get(id) ?? store.get(String(id)))
+    : (store[id] ?? store[String(id)]);
+  if (raw == null || raw === '') return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list.map((p) => String(p)).filter(Boolean);
+}
+
+/** Follow mergedToId to the surviving customer. A missing list is a no-op. */
+export function customerResolver(customers) {
+  const to = new Map();
+  for (const customer of customers ?? []) {
+    const id = positiveId(customer?.id);
+    const dest = positiveId(customer?.mergedToId);
+    if (id != null && dest != null && dest !== id) to.set(id, dest);
   }
-  return bookingPhones[id] ?? bookingPhones[String(id)] ?? null;
+  return function resolve(id) {
+    let cur = positiveId(id);
+    if (cur == null) return null;
+    const seen = new Set();
+    while (to.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = to.get(cur);
+    }
+    return cur;
+  };
 }
 
 function estimateStatusName(est) {
@@ -269,6 +308,9 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
   const crmLeads = extras.crmLeads ?? [];
   const estimates = extras.estimates ?? [];
   const bookingPhones = extras.bookingPhones ?? null;
+  const customerPhones = extras.customerPhones ?? null;
+  const resolve = customerResolver(extras.customers);
+  const custId = (id) => resolve(id);
 
   const callById = new Map();
   for (const call of calls ?? []) {
@@ -281,7 +323,7 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
     const bid = positiveId(lead?.bookingId);
     if (bid == null) continue;
     const prev = leadByBooking.get(bid);
-    if (!prev || (positiveId(lead?.customerId) != null && positiveId(prev.customerId) == null)) {
+    if (!prev || (custId(lead?.customerId) != null && custId(prev.customerId) == null)) {
       leadByBooking.set(bid, lead);
     }
   }
@@ -293,23 +335,35 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
 
   const phoneToCustomer = new Map();
   for (const call of calls ?? []) {
-    rememberPhone(phoneToCustomer, externalPhone(call), positiveId(CALL.customerId(call)));
+    rememberPhone(phoneToCustomer, externalPhone(call), custId(CALL.customerId(call)));
   }
   for (const lead of crmLeads) {
-    const cust = positiveId(lead?.customerId);
+    const cust = custId(lead?.customerId);
     const call = callById.get(positiveId(lead?.callId));
     if (call) rememberPhone(phoneToCustomer, externalPhone(call), cust);
+  }
+  if (customerPhones != null) {
+    const entries = typeof customerPhones.entries === 'function'
+      ? [...customerPhones.entries()]
+      : Object.entries(customerPhones);
+    for (const [id, phones] of entries) {
+      const cust = custId(id);
+      const list = Array.isArray(phones) ? phones : [phones];
+      for (const phone of list) rememberPhone(phoneToCustomer, phone, cust);
+    }
   }
   for (const booking of bookings) {
     const id = positiveId(booking?.id);
     const lead = id != null ? leadByBooking.get(id) : null;
-    const cust = positiveId(lead?.customerId) ?? positiveId(booking?.customerId);
-    rememberPhone(phoneToCustomer, phoneFrom(bookingPhones, id), cust);
+    const cust = custId(lead?.customerId) ?? custId(booking?.customerId);
+    for (const phone of storedPhones(bookingPhones, id)) {
+      rememberPhone(phoneToCustomer, phone, cust);
+    }
   }
 
   function callIdentity(call) {
     const phone = externalPhone(call);
-    const cust = positiveId(CALL.customerId(call)) ?? (phone ? phoneToCustomer.get(phone) ?? null : null);
+    const cust = custId(CALL.customerId(call)) ?? (phone ? phoneToCustomer.get(phone) ?? null : null);
     if (cust != null) return { key: `c:${cust}`, customerId: cust };
     if (phone) return { key: `p:${phone}`, customerId: null };
     return null;
@@ -318,19 +372,19 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
   function bookingIdentity(booking) {
     const id = positiveId(booking?.id);
     const lead = id != null ? leadByBooking.get(id) : null;
-    const direct = positiveId(lead?.customerId) ?? positiveId(booking?.customerId);
-    const phone = phoneFrom(bookingPhones, id);
+    const direct = custId(lead?.customerId) ?? custId(booking?.customerId);
+    const phones = storedPhones(bookingPhones, id);
     if (direct != null) return { key: `c:${direct}`, customerId: direct, linked: true };
-    if (phone) {
+    for (const phone of phones) {
       const mapped = phoneToCustomer.get(phone) ?? null;
       if (mapped != null) return { key: `c:${mapped}`, customerId: mapped, linked: true };
-      return { key: `p:${phone}`, customerId: null, linked: true };
     }
+    if (phones[0]) return { key: `p:${phones[0]}`, customerId: null, linked: true };
     return { key: id != null ? `b:${id}` : `b:${booking?.id}`, customerId: null, linked: false };
   }
 
   function leadIdentity(lead) {
-    const cust = positiveId(lead?.customerId);
+    const cust = custId(lead?.customerId);
     if (cust != null) return { key: `c:${cust}`, customerId: cust };
     const call = callById.get(positiveId(lead?.callId));
     if (call) {
@@ -376,12 +430,17 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
       });
     }
     const inbound = inboundLeadTouch(call, rules);
-    const outbound = outboundLeadTouch(call, rules);
+    const directOut = outboundDirectLead(call);
+    const outbound = directOut || outboundLeadTouch(call, rules);
     if (!inbound && !outbound) continue;
     const touch = {
       t,
       dir: inbound ? 'in' : 'out',
       kind: inbound ? 'in' : 'out',
+      /* Booked/Unbooked starts a lead with no trigger. Other outbound
+         calls only attach to one. An inbound lead still dates back to
+         a trigger in the lookback, because that check comes first. */
+      startsAlone: Boolean(inbound || directOut),
       agentId: positiveId(callAgentId(call)),
       customerId: ident.customerId,
       call,
@@ -418,7 +477,7 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
 
   const jobsByCustomer = new Map();
   for (const job of jobs ?? []) {
-    const cust = positiveId(job?.customerId);
+    const cust = custId(job?.customerId);
     const t = timeOf(job?.createdOn);
     if (cust == null || t == null) continue;
     if (!jobsByCustomer.has(cust)) jobsByCustomer.set(cust, []);
@@ -426,7 +485,7 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
   }
   const estimatesByCustomer = new Map();
   for (const est of estimates) {
-    const cust = positiveId(est?.customerId);
+    const cust = custId(est?.customerId);
     if (cust == null) continue;
     if (!estimatesByCustomer.has(cust)) estimatesByCustomer.set(cust, []);
     estimatesByCustomer.get(cust).push(est);
@@ -473,7 +532,7 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
       }
       let start = null;
       if (trigger) start = trigger.t;
-      else if (touch.kind === 'in') start = touch.t;
+      else if (touch.startsAlone) start = touch.t;
       else if (rules.countUntriggeredOutbound) start = touch.t;
       if (start == null) continue;
       const end = start + LEAD_WINDOW_MS;
@@ -987,6 +1046,8 @@ export function peopleForWindow({
   crmLeads = [],
   estimates = [],
   bookingPhones = null,
+  customerPhones = null,
+  customers = null,
 }) {
   const notLeadByEmployee = new Map();
   for (const call of calls) {
@@ -1011,7 +1072,7 @@ export function peopleForWindow({
   let exclusions = null;
   if (leadsReady) {
     const model = buildLeadModel(calls, jobs, now, {
-      bookings, crmLeads, estimates, bookingPhones,
+      bookings, crmLeads, estimates, bookingPhones, customerPhones, customers,
     });
     const episodes = model.episodes;
     dayEpisodes = episodes.filter((ep) => ep.firstAt >= dayStart && ep.firstAt < dayEnd);
