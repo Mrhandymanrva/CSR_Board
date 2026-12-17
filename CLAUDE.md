@@ -126,7 +126,7 @@ measured on, so change them there and nowhere else.
 | Estimates | Distinct `jobTypeId` values | Estimates are not immediately convertible revenue, and booking a free estimate is the easy way to inflate a booking rate |
 | Per-call booking rate | **DELETED 2026-07-29 — do not reinstate** | Intake-first business. See § What replaced booking rate |
 | CSR measurement | **People table: leads, closing %, jobs. No rank, no per-call rate, no target** | Owner-approved mockup D, 2026-11-12. Closing % is one lead per customer over 30 days (see `src/domain/leads.js`), not the deleted per-call rate |
-| Lead converted | A non-canceled job for that customer, from 15 minutes before the first call through 30 days after, that is not an estimate type, a recall (`recallForId` other than 0), or no-charge (`noCharge`). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing % |
+| Lead converted | A non-canceled job for that customer, from 15 minutes before the first call through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing %. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out |
 | CSR row contents | Inbound, outbound, leads, booked leads, closing % (today, still settling), trailing 30-day conversion, estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates, plus a team total | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Lead owner is the person on the first call. Inbound and outbound are today's external phone calls: see below |
 | CSR row order | **Alphabetical**, from the server | Sorting by any metric is a ranking. Stable order also lets someone find their own line from across the room |
 | Hidden from the grid | `CSR_HIDE_EMPLOYEE_IDS` drops them from People rows. Team totals still include their leads and jobs | Empty by default. If the roster is pinned, the id has to stay in `CSR_EMPLOYEE_IDS` or it is not counted |
@@ -156,8 +156,9 @@ The short version, and the part that generalises:
 - So conversion on this board is measured at the **customer level over a trailing
   30-day window**, where delayed booking is visible. As of 2026-12-16 a lead
   converts only when a real job exists in that window: not canceled, not an
-  estimate, not a recall or a no-charge visit, and not a job that clearly
-  predates the call. The People table is that measure (closing % today, still
+  estimate, not a recall, and not a job that clearly predates the call.
+  ServiceTitan's `noCharge` flag is unreliable in this tenant and must not
+  be used. The People table is that measure (closing % today, still
   settling, and a trailing 30-day rate, with estimate-only leads and
   no-customer leads counted beside it). The per-call rate stays deleted, and
   nobody is ranked.

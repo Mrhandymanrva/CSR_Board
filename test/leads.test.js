@@ -789,7 +789,7 @@ test('a lead with no customer cannot convert and stays in the denominator', () =
   assert.equal(team.noCustomer, rows.reduce((s, r) => s + r.noCustomer, 0));
 });
 
-test('recall and no-charge jobs do not convert a lead', () => {
+test('a recall does not convert a lead; a noCharge work job does', () => {
   const prev = cfg.rules.estimateJobTypeIds.slice();
   cfg.rules.estimateJobTypeIds = [9];
   try {
@@ -801,13 +801,13 @@ test('recall and no-charge jobs do not convert a lead', () => {
     assert.equal(recall[0].booked, false);
     assert.equal(recall[0].estimateOnly, false);
 
-    const warranty = buildEpisodes([
+    const noChargeWork = buildEpisodes([
       call({ type: 'Unbooked', at: T0, agent: 1, customer: 871, from: '8045558701' }),
     ], [
       job({ at: T0 + HOUR, by: 1, customer: 871, noCharge: true }),
     ], T0 + HOUR);
-    assert.equal(warranty[0].booked, false);
-    assert.equal(warranty[0].estimateOnly, false);
+    assert.equal(noChargeWork[0].booked, true);
+    assert.equal(noChargeWork[0].estimateOnly, false);
 
     const noChargeEstimate = buildEpisodes([
       call({ type: 'Unbooked', at: T0, agent: 1, customer: 872, from: '8045558702' }),
