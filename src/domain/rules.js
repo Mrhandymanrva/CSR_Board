@@ -68,9 +68,10 @@ export function netState(n) {
 
    So there is still no per-call booking rate and no rank. Recovery stays a
    trailing customer measure. The People table (owner-approved mockup D,
-   2026-11-12) is that same customer-level measure: one lead per customer
-   over 30 days, closing % with pending leads kept in. It is not the
-   deleted per-call rate. See src/domain/leads.js. */
+   2026-11-12, conversion tightened with Mason 2026-12-16) is that same
+   customer-level measure: one lead per customer over 30 days. It converts
+   only when a real job exists in the window — not a Booked disposition,
+   not an estimate, not a recall or a no-charge visit. See src/domain/leads.js. */
 
 /**
  * Calls outside opening hours are not a service failure — nobody is there.
