@@ -12,6 +12,16 @@ const ids = (k) =>
     .map((s) => s.trim())
     .filter(Boolean)
     .map(Number);
+const flag = (k, d = false) => {
+  const v = process.env[k];
+  if (v == null || v.trim() === '') return d;
+  return /^(1|true|yes|on)$/i.test(v.trim());
+};
+/* Mason, 2026-12-17: a converted lead belongs to whoever created the job.
+   `first` is the earlier rule (whoever first talked) and stays available. */
+function leadOwnerMode() {
+  return (process.env.LEAD_OWNER || 'closer').trim().toLowerCase() === 'first' ? 'first' : 'closer';
+}
 
 export const cfg = {
   st: {
@@ -76,6 +86,18 @@ export const cfg = {
     /* Days a missed caller gets to come back through the text-back loop before
        the opportunity counts as unrecovered. Observed median lag is 2.1 days. */
     recoveryDays: int('RECOVERY_WINDOW_DAYS', 7),
+    /* Lead definition, Mason 2026-12-17. Defaults are the approved decisions.
+       See the header of src/domain/leads.js before changing any of these. */
+    leadTriggerLookbackDays: int('LEAD_TRIGGER_LOOKBACK_DAYS', 7),
+    leadOutboundMinSecs: int('LEAD_OUTBOUND_MIN_SECS', 30),
+    leadUnworkedPreDays: int('LEAD_UNWORKED_PRE_DAYS', 1),
+    leadOwner: leadOwnerMode(),
+    /* Excused with no reason, and "Inquiry Only", are not leads.
+       A cold outbound call, with no booking / CRM lead / missed call
+       in the lookback, is not a lead either. */
+    leadCountExcusedNoReason: flag('LEAD_COUNT_EXCUSED_NOREASON', false),
+    leadCountInquiryOnly: flag('LEAD_COUNT_INQUIRY_ONLY', false),
+    leadCountUntriggeredOutbound: flag('LEAD_COUNT_UNTRIGGERED_OUTBOUND', false),
   },
 };
 

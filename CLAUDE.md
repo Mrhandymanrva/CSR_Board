@@ -104,6 +104,10 @@ de-duplicates concurrent refreshes. Don't add a second token path.
 constraint that matters is pagination depth, not frequency — `stGetAll` caps at
 25 pages to stop a bad filter turning into an unbounded crawl. The 60-day lead
 corpus is the exception: it asks for up to 40 pages, once an hour, not every minute.
+Booking phones are the other exception. `/bookings/{id}/contacts` runs only for
+a booking whose CRM lead has no customer, cached by booking id, and only the
+ids missing from that cache are fetched on the next hour. Do not refetch the
+whole set on the 60-second poll.
 
 **RingCentral is optional and server-side.** `CC_RC_LOG_URL` + `CC_RC_LOG_KEY`, or
 else `RC_CLIENT_ID` + `RC_CLIENT_SECRET` + `RC_JWT`. Unset means ServiceTitan-only
@@ -126,8 +130,11 @@ measured on, so change them there and nowhere else.
 | Estimates | Distinct `jobTypeId` values | Estimates are not immediately convertible revenue, and booking a free estimate is the easy way to inflate a booking rate |
 | Per-call booking rate | **DELETED 2026-07-29 — do not reinstate** | Intake-first business. See § What replaced booking rate |
 | CSR measurement | **People table: leads, closing %, jobs. No rank, no per-call rate, no target** | Owner-approved mockup D, 2026-11-12. Closing % is one lead per customer over 30 days (see `src/domain/leads.js`), not the deleted per-call rate |
-| Lead converted | A non-canceled job for that customer, from 15 minutes before the first call through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing %. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out |
-| CSR row contents | Inbound, outbound, leads, booked leads, closing % (today, still settling), trailing 30-day conversion, estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates, plus a team total | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Lead owner is the person on the first call. Inbound and outbound are today's external phone calls: see below |
+| What a lead is | One customer who asked for new work. Starts at an inbound Booked/Unbooked call, or at a trigger (ServiceTitan booking, CRM lead, or inbound Abandoned call) that a CSR works within 7 days. The clock starts when the customer reached out. An outbound call counts as that work only at 30 seconds or more. Excused with no reason, Inquiry Only, and a cold outbound call are not leads. A customer with an open job, or an estimate still Open from the last 30 days, is not a new lead | Mason, 2026-12-17. Thresholds live in `src/config.js` (`LEAD_TRIGGER_LOOKBACK_DAYS`, `LEAD_OUTBOUND_MIN_SECS`, `LEAD_OWNER`, and the three count flags). See `src/domain/leads.js` |
+| Lead owner | Whoever created the first non-canceled work job in the 30-day window. An estimate-only lead belongs to whoever created that estimate job. An unconverted lead stays with the first CSR who talked: the agent on the inbound lead call, or the caller on the outbound follow-up. In/Out is that first touch. Client Coordinators keep their row | Mason, 2026-12-17, option A2. `LEAD_OWNER=first` is the previous rule |
+| Lead converted | A non-canceled job for that customer, from 15 minutes before the lead start through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used, and an invoice of $0 is not a substitute | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing %. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out |
+| Unworked online leads | Team figure. Bookings in the trailing 30 days with no CSR follow-up from 1 day before the booking through 7 days after, one customer each. A booking with no phone and no customer is not in the count | Mason, 2026-12-17. About 1 in 4 electronic leads was getting no call |
+| CSR row contents | Inbound, outbound, leads (with in/out), booked leads, closing % (today, still settling), trailing 30-day conversion, estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates, plus a team total and the unworked-online figure | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Inbound and outbound call columns are today's external phone calls: see below |
 | CSR row order | **Alphabetical**, from the server | Sorting by any metric is a ranking. Stable order also lets someone find their own line from across the room |
 | Hidden from the grid | `CSR_HIDE_EMPLOYEE_IDS` drops them from People rows. Team totals still include their leads and jobs | Empty by default. If the roster is pinned, the id has to stay in `CSR_EMPLOYEE_IDS` or it is not counted |
 | Missed calls | "Missed", never "lost". With RingCentral unset, ServiceTitan `Abandoned` is still the miss. With it set, a call is missed when nobody here talked: no real user leg, including a hang-up in the IVR and a callback request | A person who talked and left Abandoned in ServiceTitan is "answered, no disposition", not a miss. The menu, queue, voicemail, and callback are not a person. In-hours forwards to Broadly / old Nonstop are "sent to Broadly". After hours stay off the demand tiles |
@@ -156,12 +163,14 @@ The short version, and the part that generalises:
 - So conversion on this board is measured at the **customer level over a trailing
   30-day window**, where delayed booking is visible. As of 2026-12-16 a lead
   converts only when a real job exists in that window: not canceled, not an
-  estimate, not a recall, and not a job that clearly predates the call.
-  ServiceTitan's `noCharge` flag is unreliable in this tenant and must not
-  be used. The People table is that measure (closing % today, still
-  settling, and a trailing 30-day rate, with estimate-only leads and
-  no-customer leads counted beside it). The per-call rate stays deleted, and
-  nobody is ranked.
+  estimate, not a recall, and not a job that was already open before the
+  customer reached out. ServiceTitan's `noCharge` flag is unreliable in this
+  tenant and must not be used. The People table is that measure (closing %
+  today, still settling, and a trailing 30-day rate, with estimate-only leads
+  and no-customer leads counted beside it). As of 2026-12-17 the lead itself
+  is the customer reaching out — a call, or an online lead a CSR then worked
+  — and the person who booked the job owns it. The per-call rate stays
+  deleted, and nobody is ranked.
 
 **If you are deploying this for a different franchise, re-run the analysis before
 trusting any of it.** A more dispatch-first operation may genuinely close on the
@@ -205,12 +214,15 @@ notice and try to make them consistent. Don't.
 | | Scope | Why |
 |---|---|---|
 | **Demand** — KPI strip: calls in hours, reached a person, missed | Inbound, in business hours | Measures how reachable we were and who we missed. Out-of-hours calls are not a service failure — nobody is there |
-| **Leads** — People table | One Booked/Unbooked episode per customer over 30 days, inbound or outbound, any hour | A callback is the same lead. NotLead and Excused are not leads. This is not the demand tally and not a per-call rate |
+| **Leads** — People table | One customer who asked for new work, over 30 days, any hour. Inbound Booked/Unbooked, or a booking / CRM lead / missed call that a CSR worked within 7 days | A callback is the same lead. NotLead, Excused, Inquiry Only, and a cold outbound call are not leads. This is not the demand tally and not a per-call rate |
 
-Outbound calls belong in a lead when they are Booked or Unbooked. They still
-never enter the demand tiles. Jobs booked (`createdById`) are a third number:
-one lead can book several jobs, and the owner of the lead can be a different
-person from the one who typed the job.
+An outbound call belongs in a lead when it works a trigger: a booking, a CRM
+lead, or a missed call in the prior 7 days, and the call lasted at least 30
+seconds. A cold outbound call does not. Outbound still never enters the
+demand tiles. Jobs booked (`createdById`) are a third number: one lead can
+book several jobs. The lead's owner is whoever created the first converting
+job, which is often that same person and is not the same count as jobs booked
+today.
 
 **Inbound and outbound on the People table are call counts for the local day,**
 the same ServiceTitan telecom rows as "Inbound calls (in hours)" and "Reached a person"
@@ -285,8 +297,10 @@ removes people from that grid without removing them from the team total. The row
 budget is the visible roster only.
 
 The People grid is the CSR name plus the lead metrics: inbound, outbound,
-leads, booked, closing %, 30-day conversion, estimate-booked leads,
-no-customer leads, unbooked, jobs booked, estimates. Estimate-booked and
-no-customer were added 2026-12-16 in the width of this panel. The right-hand
-panels and the footer chips are unchanged; do not steal height from them to
-fit another People column.
+leads (the count, with in/out under it), booked, closing %, 30-day conversion,
+estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates.
+The team row adds unworked online leads for the trailing 30 days.
+Estimate-booked and no-customer were added 2026-12-16 in the width of this
+panel; the in/out split and the unworked figure were added 2026-12-17 in
+that same cell, not as new columns. The right-hand panels and the footer
+chips are unchanged; do not steal height from them to fit another People column.
