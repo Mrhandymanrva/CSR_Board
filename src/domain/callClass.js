@@ -6,12 +6,17 @@ import { partyNumber } from './phone.js';
  * Answered vs missed, once a RingCentral account call-log (view=Detailed)
  * has been joined onto the ServiceTitan row.
  *
- * A call reached a person only when a real user leg was Accepted or
- * "Call connected" for at least 10 seconds. That leg is a person's
- * extension, or a forwarded / Ring Directly leg that names a person or
- * was ringing a person's extension. IVR, auto-receptionist, call queue,
- * voicemail, and callback legs are not a person. A caller who hung up in
- * the menu, or who took a callback option, was not reached.
+ * A call reached a person only when that person's own leg was Accepted or
+ * "Call connected" for at least 10 seconds. The leg is their handset
+ * (VoIP / PstnToSip, with their extension), an accept addressed to them
+ * by name or extension, or a forwarded / Ring Directly / FindMe leg to
+ * their phone. The 10 seconds are measured on that leg. A main-number
+ * accept, a department or queue accept, the menu, voicemail, and a
+ * callback are not a person — they often span the whole call and carry
+ * no extension, and they must not inherit whichever extension happened
+ * to be ringing. A caller who hung up in the menu, or who was sent to
+ * the Broadly / Nonstop overflow because nobody here picked up, was
+ * not reached.
  *
  * `summary === null` means RingCentral matching is ON but this call did not
  * join to a log row. `summary` is never `undefined` here — the poller simply
@@ -98,31 +103,71 @@ function isMenuLike(leg) {
   return /\b(ivr|auto[- ]?attendant|auto[- ]?receptionist|receptionist|voicemail|company greeting|main menu|menu|callback)\b/i.test(text);
 }
 
+function actionText(leg) {
+  return partyLabel(leg?.action, leg?.legType, leg?.reason, leg?.reasonDescription);
+}
+
+/** Forwarded, Ring Directly, or FindMe. The person is the destination, not the queue that sent it. */
+function isForwardLeg(leg) {
+  return /\b(ring\s*directly|forward(?:ed|ing)?|find\s*me)\b/i.test(actionText(leg));
+}
+
+/** A handset leg. RingCentral labels these VoIP Call, or legType PstnToSip / SipToPstn. */
+function isDeviceLeg(leg) {
+  return /\b(voip(?:\s*call)?|pstn\s*to\s*sip|sip\s*to\s*pstn)\b/i.test(actionText(leg));
+}
+
+function isTransferLeg(leg) {
+  return /\btransfer\b/i.test(actionText(leg));
+}
+
 /**
- * A queue/IVR/menu/voicemail/callback leg. A Ring Directly or forward leg
- * whose destination is a phone is a person answering off-site, even when
- * the queue name is on the `from` side.
+ * A roster person named on the destination side of the leg.
+ * The caller's display name is on `from` and is not the CSR.
  */
-function isSystemLeg(leg) {
-  if (!leg) return false;
-  const action = partyLabel(leg.action, leg.legType, leg.reason, leg.reasonDescription);
-  if (/\bring\s*directly\b/i.test(action) && partyNumber(leg.to)) return false;
-  if (/\b(forward(?:ed|ing)?|find\s*me)\b/i.test(action) && partyNumber(leg.to) && !isSystemName(leg.to?.name || '')) {
-    return false;
+function destinationIdentity(leg, employees) {
+  for (const party of [leg?.to, leg?.extension]) {
+    if (!party?.name || isSystemName(party.name)) continue;
+    const id = rcPartyIdentity(party.name, employees);
+    if (id) return id;
   }
+  return null;
+}
+
+/** An extension on the leg, or a destination name that is a roster person. */
+function isPersonDestination(leg, employees) {
+  if (legPersonExt(leg)) return true;
+  return destinationIdentity(leg, employees) != null;
+}
+
+/**
+ * A queue, IVR, menu, voicemail, callback, main-number, or department leg.
+ * A Ring Directly or forward leg whose destination is a phone is a person
+ * answering off-site, even when the queue name is on the `from` side.
+ *
+ * A menu leg often carries the company number next to its name. The name
+ * is what makes it a menu; the number must not hide that. An Accepted leg
+ * with no user extension and no roster name is the main number or a
+ * department ("Richmond Main", "Client Coordinators"). Those span the
+ * whole call and are not someone talking.
+ */
+function isSystemLeg(leg, employees = null) {
+  if (!leg) return false;
+  if (isForwardLeg(leg) && partyNumber(leg.to) && !isSystemName(leg.to?.name || '')) return false;
+  const action = actionText(leg);
   if (/\b(ivr|voicemail|auto[- ]?attendant|auto[- ]?receptionist|receptionist|call ?queue|callback)\b/i.test(action)) {
     return true;
   }
   if (isCallbackLeg(leg)) return true;
   const dest = partyLabel(leg.to?.name, leg.extension?.name);
-  if (isSystemName(dest) && !partyNumber(leg.to)) return true;
-  if (isSystemName(dest) && isSystemName(action)) return true;
+  if (isSystemName(dest)) return true;
+  if (isTalkResult(leg?.result) && !isDeviceLeg(leg) && !isPersonDestination(leg, employees)) return true;
   return false;
 }
 
 /** A system leg that explains the call without a person picking up. */
-function systemLegExplains(leg) {
-  if (!isSystemLeg(leg)) return false;
+function systemLegExplains(leg, employees = null) {
+  if (!isSystemLeg(leg, employees)) return false;
   if (isCallbackLeg(leg)) return true;
   if (isAnsweredResult(leg?.result) || isTalkResult(leg?.result)) return true;
   if (isMenuLike(leg) && isUnansweredResult(leg?.result)) return true;
@@ -159,13 +204,13 @@ function identityFromNames(leg, employees) {
  * The extension that was ringing when a forwarded / Ring Directly leg
  * connected. The connected leg often has a cell number and no extension.
  */
-function ringingExtension(rec, connectedLeg, overflow) {
+function ringingExtension(rec, connectedLeg, overflow, employees = null) {
   const cStart = legStartMs(connectedLeg, rec);
   const cEnd = cStart == null ? null : cStart + legSeconds(connectedLeg) * 1000;
   let best = null;
   for (const leg of rec?.legs ?? []) {
     if (leg === connectedLeg) continue;
-    if (mentionsOverflow(leg, overflow) || isSystemLeg(leg)) continue;
+    if (mentionsOverflow(leg, overflow) || isSystemLeg(leg, employees)) continue;
     const ext = legPersonExt(leg);
     if (!ext) continue;
     const start = legStartMs(leg, rec);
@@ -197,14 +242,18 @@ function knownCandidate(c) {
  * The person who talked on the RingCentral sessions already matched to one
  * ServiceTitan call.
  *
- * The longest user leg with result Accepted or "Call connected" and
- * duration of at least 10 seconds. Overflow and forward-to-Broadly legs
- * are out. So are queue, IVR, menu, auto-receptionist, voicemail, and
- * callback legs.
+ * The longest real person leg with result Accepted or "Call connected"
+ * and duration of at least 10 seconds, measured on that leg. Overflow
+ * and forward-to-Broadly legs are out. So are the main-number accept,
+ * department and queue accepts, IVR, menu, auto-receptionist, voicemail,
+ * and callback legs. A transfer is the same conversation as the handset
+ * leg already counted.
  *
  * A forwarded or Ring Directly leg often has no extension. Then the name
  * on the leg is matched to the roster / extension map, and failing that,
- * the extension that was ringing when the call connected.
+ * the extension that was ringing when the call connected. A queue or
+ * main-number accept never borrows that extension: it has no person of
+ * its own.
  *
  * Returns `{ ext, employeeId }`. Either may be null. `ext` is null when
  * no extension could be named; `employeeId` is set when the name matched
@@ -216,19 +265,26 @@ export function talkingParty(records, overflow, employees = null) {
     for (const leg of rec?.legs ?? []) {
       if (!isTalkResult(leg?.result)) continue;
       if (mentionsOverflow(leg, overflow)) continue;
-      if (isSystemLeg(leg)) continue;
+      if (isTransferLeg(leg)) continue;
+      if (isSystemLeg(leg, employees)) continue;
       const secs = legSeconds(leg);
       if (secs < 10) continue;
+      const forward = isForwardLeg(leg);
       let ext = legPersonExt(leg);
       let employeeId = null;
       if (!ext) {
-        const named = identityFromNames(leg, employees);
+        // A handset leg names the CSR on `from`. An accept or a forward
+        // names them on `to`. The caller's name is not a candidate.
+        const named = (forward || isDeviceLeg(leg))
+          ? identityFromNames(leg, employees)
+          : destinationIdentity(leg, employees);
         if (named) {
           ext = named.ext;
           employeeId = named.employeeId;
         }
       }
-      if (!ext && employeeId == null) ext = ringingExtension(rec, leg, overflow);
+      // Only a forward may inherit the extension that was ringing.
+      if (!ext && employeeId == null && forward) ext = ringingExtension(rec, leg, overflow, employees);
       if (!ext && employeeId == null) continue;
       if (employeeId == null && ext) employeeId = rcExtensionEmployeeId(ext);
       const start = legStartMs(leg, rec);
@@ -276,14 +332,16 @@ export function summarizeRc(records, overflow, employees = null) {
     if (!legs.length && isAnsweredResult(rec?.result) && !recOverflow) systemAccept = true;
     for (const leg of legs) {
       if (isUnansweredResult(leg?.result)) unanswered = true;
-      if (systemLegExplains(leg) && !mentionsOverflow(leg, overflow)) systemAccept = true;
+      if (systemLegExplains(leg, employees) && !mentionsOverflow(leg, overflow)) systemAccept = true;
     }
   }
   return {
     accepted,
     broadly,
     unanswered,
-    systemOnly: !accepted && systemAccept && !broadly,
+    // Broadly does not clear this. A queue accept is still not a person
+    // when the call also overflowed.
+    systemOnly: !accepted && systemAccept,
     talkerExt: party.ext,
     talkerId: party.employeeId,
   };
@@ -296,12 +354,14 @@ export function classifyCall(call, summary) {
   const stHandled = HANDLED.has(type);
   const human = Boolean(summary?.accepted);
   const systemOnly = Boolean(summary?.systemOnly);
-  // A menu, queue, voicemail, or callback accept is not a person, and a
-  // NotLead or Excused with nobody on the row does not make it one. An agent
-  // still counts — including Booked/Unbooked, where that agent is the closer,
-  // and Abandoned where ServiceTitan recorded someone the log called a miss.
-  const answered = human || stAgent || (stHandled && !systemOnly);
-  const broadly = Boolean(summary?.broadly) && !answered;
+  const sawBroadly = Boolean(summary?.broadly);
+  // A menu, queue, main-number, or department accept is not a person, and
+  // neither is a forward to Broadly. A NotLead or Excused with nobody on
+  // the row does not make it one. An agent still counts — including
+  // Booked/Unbooked, where that agent is the closer, and Abandoned where
+  // ServiceTitan recorded someone the log called a miss.
+  const answered = human || stAgent || (stHandled && !systemOnly && !sawBroadly);
+  const broadly = sawBroadly && !answered;
   const matched = summary != null;
   let missed = false;
   if (isInbound(call) && !answered && !broadly) {
