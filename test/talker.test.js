@@ -854,6 +854,148 @@ test('one session matched to two ServiceTitan rows credits the agent once', () =
   );
 });
 
+test('a department accept does not inherit an extension that was only ringing', () => {
+  // Dec 16, 9:37 AM. Kris talked 137s. Briana's phone was offline at the
+  // start, so the main-number accept — longer than Kris's leg and carrying
+  // no extension — used to be credited to Briana.
+  const from = '8045551714';
+  const later = new Date(Date.parse(AT) + 20_000).toISOString();
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([
+    rcSession({
+      id: 'dept',
+      from,
+      duration: 176,
+      legs: [
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 176, durationMs: 176_000, startTime: AT,
+          from: { name: 'Richmond Main - WIRELESS CALLER' },
+          to: { phoneNumber: '+17579078900' },
+        },
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 13, durationMs: 13_000, startTime: AT,
+          from: { name: 'WIRELESS CALLER' },
+          to: { name: 'Main Menu (Draft)', phoneNumber: '+18043628463' },
+        },
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 162, durationMs: 162_000, startTime: later,
+          from: { name: 'Richmond Main - WIRELESS CALLER' },
+          to: { name: 'Richmond Main' },
+        },
+        {
+          action: 'VoIP Call', result: 'IP Phone Offline', duration: 0, durationMs: 0, startTime: AT,
+          from: { name: 'Briana Logan' },
+          to: { extensionNumber: '109', phoneNumber: '+18043628463' },
+        },
+        {
+          action: 'VoIP Call', result: 'Call connected', duration: 137, durationMs: 137_000, startTime: later,
+          from: { name: 'Kris Ranario' },
+          to: { extensionNumber: '110', phoneNumber: '+18043628463' },
+        },
+      ],
+    }),
+  ]), OVERFLOW);
+  assert.equal(call._rc.talkerExt, '110');
+  assert.equal(call._rc.answered, true);
+  assert.equal(call._rc.broadly, false);
+  const { rows } = people([call], { csrIds: [CHERIE, KRIS] });
+  assert.equal(row(rows, 'Kris Ranario').inbound, 1);
+});
+
+test('a queue leg longer than 10 seconds does not make a short handset connection answered', () => {
+  const from = '8045551715';
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([
+    rcSession({
+      id: 'short-handset',
+      from,
+      duration: 29,
+      legs: [
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 29, durationMs: 29_000, startTime: AT,
+          to: { phoneNumber: '+17579078900' },
+          from: { name: 'Richmond Main - WIRELESS CALLER' },
+        },
+        {
+          action: 'VoIP Call', result: 'Call connected', duration: 7, durationMs: 7_000, startTime: AT,
+          from: { name: 'Kris Ranario' },
+          to: { extensionNumber: '110', phoneNumber: '+18043628463' },
+        },
+      ],
+    }),
+  ]), OVERFLOW);
+  assert.equal(call._rc.talkerExt, null);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.missed, true);
+});
+
+test('FindMe to Broadly is not reached when the only other accepts are the queue', () => {
+  const from = '8045551716';
+  const call = stCall({ from, type: 'Abandoned' });
+  annotateInbound([call], indexRcRecords([
+    rcSession({
+      id: 'broadly-queue',
+      from,
+      duration: 284,
+      legs: [
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 284, durationMs: 284_000, startTime: AT,
+          to: { phoneNumber: '+18043628463' },
+          from: { name: 'Client Coordinators - RYAN BARNES' },
+        },
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 266, durationMs: 266_000, startTime: AT,
+          to: { name: 'Client Coordinators' },
+          from: { name: 'Client Coordinators - RYAN BARNES' },
+        },
+        {
+          action: 'VoIP Call', result: 'No Answer', duration: 30, durationMs: 30_000, startTime: AT,
+          from: { name: 'Ivie Villagracia' },
+          to: { extensionNumber: '115', phoneNumber: '+18043628463' },
+        },
+        {
+          action: 'FindMe', result: 'Call connected', duration: 73, durationMs: 73_000, startTime: AT,
+          direction: 'Outbound',
+          from: { name: 'Client Coordinators' },
+          to: { phoneNumber: '+18047814293' },
+        },
+      ],
+    }),
+  ]), OVERFLOW);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.broadly, true);
+  assert.equal(call._rc.missed, false);
+  assert.equal(call._rc.talkerExt, null);
+});
+
+test('a NotLead that never leaves the menu is a miss, even when the menu leg also carries the main number', () => {
+  const from = '8045551717';
+  const call = stCall({ from, type: 'NotLead' });
+  annotateInbound([call], indexRcRecords([
+    rcSession({
+      id: 'menu-only',
+      from,
+      duration: 24,
+      legs: [
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 24, durationMs: 24_000, startTime: AT,
+          from: { phoneNumber: `+1${from}`, name: 'NEWBY ASHLEY' },
+          to: { phoneNumber: '+18043628463' },
+        },
+        {
+          action: 'Phone Call', result: 'Accepted', duration: 24, durationMs: 24_000, startTime: AT,
+          from: { phoneNumber: `+1${from}`, name: 'NEWBY ASHLEY' },
+          to: { name: 'Main Menu (Draft)', phoneNumber: '+18043628463' },
+        },
+      ],
+    }),
+  ]), OVERFLOW);
+  assert.equal(call._rc.answered, false);
+  assert.equal(call._rc.missed, true);
+  assert.equal(call._rc.broadly, false);
+  assert.equal(call._rc.talkerExt, null);
+});
+
 test('a hidden CSR stays in the team total and is not copied onto other staff', () => {
   const call = stCall({ from: '8045559801', type: 'Booked', agent: AMY });
   const roster = { csrIds: [CHERIE, AMY], hideIds: [AMY] };
