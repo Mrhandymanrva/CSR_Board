@@ -21,7 +21,8 @@ import {
  *     the job's createdById.
  *   - Converted only when a real job for that customer is created from 15
  *     minutes before the first call through 30 days after it. A real job is
- *     not canceled, not an estimate type, not a recall, and not no-charge.
+ *     not canceled, not an estimate type, and not a recall. ServiceTitan's
+ *     noCharge flag is unreliable in this tenant and must not be used.
  *     The Booked disposition does not convert a lead on its own.
  *   - Estimate-only: not converted, and a non-canceled estimate job falls in
  *     that same window. Counted beside the 30-day rate, not inside it.
@@ -63,21 +64,23 @@ export function isNotLeadCall(call) {
  *
  *   recall    — `recallForId` is a real id. A return visit on a previous job.
  *               `0` is not a recall: ServiceTitan uses 0 as an empty id.
- *   estimate  — job type is in ESTIMATE_JOB_TYPE_IDS, including a no-charge
- *               estimate appointment. A recall whose type is Estimate stays
- *               a recall: it is not a new estimate booking.
- *   noCharge  — `noCharge === true` on any other type. Warranty / no-charge
- *               work, the same flag the tech board already trusts.
+ *   estimate  — job type is in ESTIMATE_JOB_TYPE_IDS. A recall whose type is
+ *               Estimate stays a recall: it is not a new estimate booking.
  *   work      — the only kind that converts a lead.
  *
- * Absent flags count as work. A job we cannot identify as recall, warranty,
- * or estimate is still a conversion; we do not drop it on a missing field.
+ * ServiceTitan's `noCharge` flag is unreliable in this tenant and must not
+ * be used. It is set on about half of real paid jobs, including completed
+ * invoiced work, so it does not mean the visit was free. A work job with
+ * `noCharge === true` still converts. Do not replace this with an invoice
+ * total of $0: a new booking has no invoice yet.
+ *
+ * Absent flags count as work. A job we cannot identify as recall or estimate
+ * is still a conversion; we do not drop it on a missing field.
  */
 export function leadJobKind(job) {
   const recall = job?.recallForId;
   if (recall != null && recall !== 0 && recall !== '0') return 'recall';
   if (isEstimate(job)) return 'estimate';
-  if (job?.noCharge === true) return 'noCharge';
   return 'work';
 }
 
