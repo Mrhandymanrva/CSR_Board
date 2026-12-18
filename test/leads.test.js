@@ -7,7 +7,10 @@ import {
   buildEpisodes,
   mergeFresh,
   peopleForWindow,
+  unworkedOnlineLeads,
+  buildLeadModel,
 } from '../src/domain/leads.js';
+import { bookingIdsNeedingContacts, customerIdsNeedingContacts } from '../src/poll/index.js';
 
 const HOUR = 3600_000;
 const DAY = 86400000;
@@ -16,15 +19,17 @@ const T0 = Date.parse('2026-11-12T15:00:00.000Z');
 let seq = 1;
 function call({
   type, at, agent, customer, from, to, direction = 'Inbound', outbound = false, id,
+  duration = '00:03:00', reason = null,
 }) {
   const leadCall = {
     direction: outbound ? 'Outbound' : direction,
     callType: type,
     receivedOn: new Date(at).toISOString(),
-    duration: '00:03:00',
+    duration,
     from: from ?? null,
     to: to ?? null,
   };
+  if (reason) leadCall.reason = { id: 1, name: reason };
   if (customer != null) leadCall.customer = { id: customer };
   if (outbound) leadCall.createdBy = agent != null ? { id: agent } : null;
   else if (agent != null) leadCall.agent = { id: agent, name: 'Agent' };
@@ -33,7 +38,7 @@ function call({
 
 function job({
   at, by, customer, typeId = 1, status = 'Scheduled', id,
-  noCharge = false, recallForId = null,
+  noCharge = false, recallForId = null, completedOn = null,
 }) {
   return {
     id: id ?? seq++,
@@ -44,6 +49,37 @@ function job({
     jobStatus: status,
     noCharge,
     recallForId,
+    completedOn: completedOn == null ? null : new Date(completedOn).toISOString(),
+  };
+}
+
+function booking({ at, id, source = 'Angi', customer = null }) {
+  return {
+    id: id ?? seq++,
+    createdOn: new Date(at).toISOString(),
+    source,
+    customerId: customer,
+  };
+}
+
+function crmLead({ at, id, customer = null, bookingId = null, callId = null }) {
+  return {
+    id: id ?? seq++,
+    createdOn: new Date(at).toISOString(),
+    customerId: customer,
+    bookingId,
+    callId,
+    status: 'Open',
+  };
+}
+
+function estimate({ at, customer, status = 'Open', soldAt = null, id }) {
+  return {
+    id: id ?? seq++,
+    customerId: customer,
+    createdOn: new Date(at).toISOString(),
+    status: { name: status, value: 0 },
+    soldOn: soldAt == null ? null : new Date(soldAt).toISOString(),
   };
 }
 
@@ -78,7 +114,10 @@ test('one lead per customer within 30 days, inbound and outbound', () => {
     job({ at: T0 + 5 * DAY, by: 3, customer: 10 }),
   ], T0 + 6 * DAY);
   assert.equal(episodes.length, 1);
-  assert.equal(episodes[0].ownerId, 1);
+  assert.equal(episodes[0].firstTouchOwnerId, 1);
+  assert.equal(episodes[0].channel, 'in');
+  /* The converting job was typed by agent 3, so the booker owns the lead. */
+  assert.equal(episodes[0].ownerId, 3);
   assert.equal(episodes[0].booked, true);
   assert.equal(episodes[0].calls.length, 3);
 });
@@ -128,7 +167,9 @@ test('a Booked call does not convert a lead; a real job in the window does', () 
     job({ at: T0 + 3 * DAY, by: 3, customer: 21 }),
   ], T0 + 3 * DAY);
   assert.equal(byJob[0].booked, true);
-  assert.deepEqual(byJob[0].bookedForOthers, [3]);
+  assert.equal(byJob[0].ownerId, 3);
+  assert.equal(byJob[0].firstTouchOwnerId, 1);
+  assert.deepEqual(byJob[0].bookedForOthers, []);
 
   const cancelled = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 22, from: '8045550202' }),
@@ -147,7 +188,7 @@ test('a Booked call does not convert a lead; a real job in the window does', () 
   const tooEarly = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 24, from: '8045550204' }),
   ], [
-    job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 24 }),
+    job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 24, completedOn: T0 - JOB_GRACE_MS, status: 'Completed' }),
   ], T0);
   assert.equal(tooEarly[0].booked, false);
 
@@ -241,15 +282,18 @@ test('jobs booked follow createdById, not the lead owner, and estimates are flag
       job({ at: T0, by: 3, customer: 50, typeId: 1 }),
       job({ at: T0 + 1000, by: 3, customer: 50, typeId: 9 }),
       job({ at: T0 + 2000, by: 3, customer: 51, status: 'Canceled' }),
-      job({ at: T0 - 2 * DAY, by: 3, customer: 50 }),
+      job({ at: T0 - 2 * DAY, by: 3, customer: 50, completedOn: T0 - DAY, status: 'Completed' }),
     ],
   });
   const riley = rows.find((r) => r.n === 'Riley Chen');
   const casey = rows.find((r) => r.n === 'Casey Morgan');
-  assert.equal(riley.leads, 1);
-  assert.equal(riley.bookedLeads, 1);
+  /* Riley took the call. Casey typed the work job, so Casey owns the lead.
+     Jobs booked is still every job Casey created, which is not the lead count. */
+  assert.equal(riley.leads, 0);
+  assert.equal(riley.bookedLeads, 0);
   assert.equal(riley.booked, 0);
-  assert.equal(casey.leads, 0);
+  assert.equal(casey.leads, 1);
+  assert.equal(casey.bookedLeads, 1);
   assert.equal(casey.booked, 2);
   assert.equal(casey.est, 1);
   assert.equal(team.booked, 2);
@@ -562,13 +606,16 @@ test('the people table shows inbound and outbound and hides not a lead', async (
   assert.match(html, /Other staff/);
   assert.match(html, /unattributed/);
   assert.match(html, /leads, not jobs/);
-  assert.match(html, /booked or unbooked/);
-  assert.match(html, /Booked or Unbooked calls only/);
+  assert.match(html, /in · out/);
+  assert.match(html, /c\.leadsIn/);
+  assert.match(html, /unworked online/);
+  assert.match(html, /Booker owns the lead/);
   assert.match(html, /Est\. booked/);
   assert.match(html, /No cust\./);
   assert.match(html, /c\.estimateBooked/);
   assert.match(html, /c\.noCustomer/);
   assert.match(html, /real job within 30 days/);
+  assert.doesNotMatch(html, /First-call owner/);
 });
 
 test('mergeFresh swaps only the window being refreshed', () => {
@@ -600,7 +647,8 @@ test('a Booked call whose only job was canceled is not converted', () => {
     job({ at: T0 + 2 * HOUR, by: 3, customer: 821 }),
   ], T0 + 2 * HOUR);
   assert.equal(live[0].booked, true);
-  assert.deepEqual(live[0].bookedForOthers, [3]);
+  assert.equal(live[0].ownerId, 3);
+  assert.deepEqual(live[0].bookedForOthers, []);
 
   const { rows, team } = people({ calls, jobs });
   const jordan = rows.find((r) => r.n === 'Jordan Hale');
@@ -660,7 +708,7 @@ test('an estimate-only job is not a conversion and is counted beside the 30-day 
   }
 });
 
-test('a job that predates the lead does not convert it; one typed during the call does', () => {
+test('an open job blocks a new lead; a finished earlier job does not convert the next one', () => {
   assert.equal(JOB_GRACE_MS, 15 * 60 * 1000);
 
   const earlierToday = buildEpisodes([
@@ -668,14 +716,22 @@ test('a job that predates the lead does not convert it; one typed during the cal
   ], [
     job({ at: T0 - 2 * HOUR, by: 1, customer: 840 }),
   ], T0);
-  assert.equal(earlierToday[0].booked, false);
+  assert.equal(earlierToday.length, 0);
 
   const dayBefore = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 841, from: '8045558401' }),
   ], [
     job({ at: T0 - DAY, by: 1, customer: 841 }),
   ], T0);
-  assert.equal(dayBefore[0].booked, false);
+  assert.equal(dayBefore.length, 0);
+
+  const finished = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 841, from: '8045558401' }),
+  ], [
+    job({ at: T0 - DAY, by: 1, customer: 841, completedOn: T0 - HOUR, status: 'Completed' }),
+  ], T0);
+  assert.equal(finished.length, 1);
+  assert.equal(finished[0].booked, false);
 
   const during = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 842, from: '8045558402' }),
@@ -687,17 +743,28 @@ test('a job that predates the lead does not convert it; one typed during the cal
   const justOutside = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 843, from: '8045558403' }),
   ], [
-    job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 843 }),
+    job({
+      at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 843,
+      completedOn: T0 - JOB_GRACE_MS, status: 'Completed',
+    }),
   ], T0);
   assert.equal(justOutside[0].booked, false);
+
+  const openStill = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 843, from: '8045558499' }),
+  ], [
+    job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 843 }),
+  ], T0);
+  assert.equal(openStill.length, 0);
 
   const { rows } = people({
     calls: [call({ type: 'Booked', at: T0, agent: 1, customer: 844, from: '8045558404' })],
     jobs: [job({ at: T0 - 2 * HOUR, by: 1, customer: 844 })],
   });
   const jordan = rows.find((r) => r.n === 'Jordan Hale');
+  assert.equal(jordan.leads, 0);
   assert.equal(jordan.bookedLeads, 0);
-  assert.equal(jordan.closingPct, 0);
+  assert.equal(jordan.closingPct, null);
   assert.equal(jordan.trailBooked, 0);
   /* The job is still inside the local day, so jobs-booked counts it. */
   assert.equal(jordan.booked, 1);
@@ -711,7 +778,9 @@ test('a job created within 30 days of the first call converts the lead', () => {
   ], T0 + 20 * DAY);
   assert.equal(late[0].booked, true);
   assert.equal(late[0].estimateOnly, false);
-  assert.deepEqual(late[0].bookedForOthers, [3]);
+  assert.equal(late[0].ownerId, 3);
+  assert.equal(late[0].firstTouchOwnerId, 1);
+  assert.deepEqual(late[0].bookedForOthers, []);
 
   const onWindowEnd = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 851, from: '8045558501' }),
@@ -842,4 +911,364 @@ test('a recall does not convert a lead; a noCharge work job does', () => {
   } finally {
     cfg.rules.estimateJobTypeIds = prev;
   }
+});
+
+test('a missed call plus a long enough callback is one outbound lead starting at the miss', () => {
+  const episodes = buildEpisodes([
+    call({ type: 'Abandoned', at: T0, from: '8045559001', customer: 900 }),
+    call({
+      type: 'Unbooked', at: T0 + 2 * HOUR, agent: 1, customer: 900,
+      outbound: true, to: '8045559001',
+    }),
+  ], [
+    job({ at: T0 + 3 * HOUR, by: 2, customer: 900 }),
+  ], T0 + DAY);
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].firstAt, T0);
+  assert.equal(episodes[0].channel, 'out');
+  assert.equal(episodes[0].firstTouchOwnerId, 1);
+  assert.equal(episodes[0].ownerId, 2);
+  assert.equal(episodes[0].booked, true);
+});
+
+test('an outbound call under 30 seconds does not work a trigger', () => {
+  const episodes = buildEpisodes([
+    call({ type: 'Abandoned', at: T0, from: '8045559002', customer: 901 }),
+    call({
+      type: 'Excused', at: T0 + HOUR, agent: 1, customer: 901,
+      outbound: true, to: '8045559002', duration: '00:00:29',
+    }),
+  ], [
+    job({ at: T0 + HOUR, by: 1, customer: 901 }),
+  ], T0 + HOUR);
+  assert.equal(episodes.length, 0);
+
+  const worked = buildEpisodes([
+    call({ type: 'Abandoned', at: T0, from: '8045559003', customer: 902 }),
+    call({
+      type: 'Excused', at: T0 + HOUR, agent: 1, customer: 902,
+      outbound: true, to: '8045559003', duration: '00:00:30',
+    }),
+  ], [
+    job({ at: T0 + HOUR, by: 1, customer: 902 }),
+  ], T0 + HOUR);
+  assert.equal(worked.length, 1);
+  assert.equal(worked[0].booked, true);
+  assert.equal(worked[0].ownerId, 1);
+});
+
+test('a cold outbound that is not Booked or Unbooked is not a lead', () => {
+  const cold = buildEpisodes([
+    call({
+      type: 'Excused', at: T0, agent: 1, customer: 910,
+      outbound: true, to: '8045559100',
+    }),
+  ], [
+    job({ at: T0, by: 1, customer: 910 }),
+  ], T0);
+  assert.equal(cold.length, 0);
+
+  const prev = cfg.rules.leadCountUntriggeredOutbound;
+  cfg.rules.leadCountUntriggeredOutbound = true;
+  try {
+    const counted = buildEpisodes([
+      call({
+        type: 'Excused', at: T0, agent: 1, customer: 911,
+        outbound: true, to: '8045559101',
+      }),
+    ], [], T0);
+    assert.equal(counted.length, 1);
+    assert.equal(counted[0].channel, 'out');
+    assert.equal(counted[0].ownerId, 1);
+    assert.equal(counted[0].booked, false);
+  } finally {
+    cfg.rules.leadCountUntriggeredOutbound = prev;
+  }
+});
+
+test('an outbound Booked or Unbooked call starts a lead without a trigger', () => {
+  const [ep] = buildEpisodes([
+    call({
+      type: 'Booked', at: T0, agent: 1, customer: 320732218,
+      outbound: true, to: '8045559137',
+    }),
+  ], [
+    job({ at: T0 + HOUR, by: 2, customer: 320732218, id: 147137 }),
+  ], T0 + HOUR);
+  assert.equal(ep.channel, 'out');
+  assert.equal(ep.firstAt, T0);
+  assert.equal(ep.firstTouchOwnerId, 1);
+  assert.equal(ep.booked, true);
+  assert.equal(ep.ownerId, 2);
+
+  const dated = buildEpisodes([
+    call({ type: 'Abandoned', at: T0, customer: 88, from: '8045550088' }),
+    call({
+      type: 'Unbooked', at: T0 + 2 * DAY, agent: 1, customer: 88,
+      outbound: true, to: '8045550088',
+    }),
+  ], [], T0 + 2 * DAY);
+  assert.equal(dated.length, 1);
+  assert.equal(dated[0].firstAt, T0);
+  assert.equal(dated[0].channel, 'out');
+});
+
+test('Excused with no reason and Inquiry Only are not leads', () => {
+  const calls = [
+    call({ type: 'Excused', at: T0, agent: 1, customer: 920, from: '8045559200' }),
+    call({ type: 'Excused', at: T0, agent: 1, customer: 921, from: '8045559201', reason: 'Inquiry Only' }),
+    call({ type: 'NotLead', at: T0, agent: 1, customer: 922, from: '8045559202', reason: 'Inquiry Only' }),
+    call({ type: 'Excused', at: T0, agent: 1, customer: 923, from: '8045559203', reason: 'Not our work' }),
+  ];
+  assert.equal(buildEpisodes(calls, [], T0).length, 0);
+
+  const prevReason = cfg.rules.leadCountExcusedNoReason;
+  const prevInquiry = cfg.rules.leadCountInquiryOnly;
+  cfg.rules.leadCountExcusedNoReason = true;
+  cfg.rules.leadCountInquiryOnly = true;
+  try {
+    const counted = buildEpisodes(calls, [], T0);
+    assert.equal(counted.length, 3);
+    assert.equal(counted.every((ep) => ep.booked === false), true);
+  } finally {
+    cfg.rules.leadCountExcusedNoReason = prevReason;
+    cfg.rules.leadCountInquiryOnly = prevInquiry;
+  }
+});
+
+test('an open estimate blocks a new lead; a sold one does not', () => {
+  const open = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 930, from: '8045559300' }),
+  ], [], T0, {
+    estimates: [estimate({ at: T0 - 10 * DAY, customer: 930 })],
+  });
+  assert.equal(open.length, 0);
+
+  const old = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 931, from: '8045559301' }),
+  ], [], T0, {
+    estimates: [estimate({ at: T0 - 40 * DAY, customer: 931 })],
+  });
+  assert.equal(old.length, 1);
+
+  const sold = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 932, from: '8045559302' }),
+  ], [], T0, {
+    estimates: [estimate({
+      at: T0 - 5 * DAY, customer: 932, status: 'Sold', soldAt: T0 - 4 * DAY,
+    })],
+  });
+  assert.equal(sold.length, 1);
+  assert.equal(sold[0].booked, false);
+
+  const inactive = estimate({ at: T0 - 5 * DAY, customer: 933 });
+  inactive.active = false;
+  const dropped = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 933, from: '8045559303' }),
+  ], [], T0, { estimates: [inactive] });
+  assert.equal(dropped.length, 1);
+});
+
+test('a booking followed by a callback starts at the booking, and day 8 does not', () => {
+  const phones = new Map([[501, '8045559400']]);
+  const inWindow = buildEpisodes([
+    call({
+      type: 'Unbooked', at: T0 + 3 * DAY, agent: 2, customer: 940,
+      outbound: true, to: '8045559400',
+    }),
+  ], [
+    job({ at: T0 + 4 * DAY, by: 1, customer: 940 }),
+  ], T0 + 4 * DAY, {
+    bookings: [booking({ at: T0, id: 501, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0 + 1000, customer: 940, bookingId: 501 })],
+    bookingPhones: phones,
+  });
+  assert.equal(inWindow.length, 1);
+  assert.equal(inWindow[0].firstAt, T0);
+  assert.equal(inWindow[0].channel, 'out');
+  assert.equal(inWindow[0].firstTouchOwnerId, 2);
+  assert.equal(inWindow[0].ownerId, 1);
+  assert.equal(inWindow[0].booked, true);
+
+  const late = buildEpisodes([
+    call({
+      type: 'Unbooked', at: T0 + 8 * DAY, agent: 2, customer: 941,
+      outbound: true, to: '8045559401',
+    }),
+  ], [], T0 + 8 * DAY, {
+    bookings: [booking({ at: T0, id: 502 })],
+    crmLeads: [crmLead({ at: T0, customer: 941, bookingId: 502 })],
+  });
+  assert.equal(late.length, 1);
+  assert.equal(late[0].firstAt, T0 + 8 * DAY);
+  assert.equal(late[0].channel, 'out');
+});
+
+test('the same customer inside 30 days is one lead, and the booker owns a converted one', () => {
+  const prev = cfg.rules.leadOwner;
+  const calls = [
+    call({ type: 'Unbooked', at: T0, agent: 2, customer: 950, from: '8045559500' }),
+    call({
+      type: 'Booked', at: T0 + 2 * DAY, agent: 2, customer: 950,
+      outbound: true, to: '8045559500',
+    }),
+  ];
+  const jobs = [job({ at: T0 + 2 * DAY, by: 1, customer: 950, typeId: 1 })];
+  try {
+    cfg.rules.leadOwner = 'closer';
+    const closer = buildEpisodes(calls, jobs, T0 + 2 * DAY);
+    assert.equal(closer.length, 1);
+    assert.equal(closer[0].ownerId, 1);
+    assert.equal(closer[0].channel, 'in');
+
+    cfg.rules.leadOwner = 'first';
+    const first = buildEpisodes(calls, jobs, T0 + 2 * DAY);
+    assert.equal(first.length, 1);
+    assert.equal(first[0].ownerId, 2);
+    assert.equal(first[0].booked, true);
+  } finally {
+    cfg.rules.leadOwner = prev;
+  }
+});
+
+test('an estimate-only lead is owned by whoever created the estimate job', () => {
+  const prev = cfg.rules.estimateJobTypeIds.slice();
+  cfg.rules.estimateJobTypeIds = [9];
+  try {
+    const [ep] = buildEpisodes([
+      call({ type: 'Unbooked', at: T0, agent: 2, customer: 960, from: '8045559600' }),
+    ], [
+      job({ at: T0 + HOUR, by: 1, customer: 960, typeId: 9 }),
+    ], T0 + HOUR);
+    assert.equal(ep.booked, false);
+    assert.equal(ep.estimateOnly, true);
+    assert.equal(ep.ownerId, 1);
+    assert.equal(ep.firstTouchOwnerId, 2);
+  } finally {
+    cfg.rules.estimateJobTypeIds = prev;
+  }
+});
+
+test('unworked online leads are bookings with no follow-up, one customer each', () => {
+  const model = buildLeadModel([
+    call({
+      type: 'Unbooked', at: T0 + HOUR, agent: 1, customer: 970,
+      outbound: true, to: '8045559700',
+    }),
+  ], [], T0 + DAY, {
+    bookings: [
+      booking({ at: T0, id: 701, source: 'Angi' }),
+      booking({ at: T0 + 2 * HOUR, id: 702, source: 'Angi' }),
+      booking({ at: T0, id: 703, source: 'LSA' }),
+      booking({ at: T0, id: 704, source: 'Other' }),
+    ],
+    crmLeads: [
+      crmLead({ at: T0, customer: 970, bookingId: 701 }),
+      crmLead({ at: T0 + 2 * HOUR, customer: 970, bookingId: 702 }),
+      crmLead({ at: T0, customer: 971, bookingId: 703 }),
+    ],
+  });
+  const unworked = unworkedOnlineLeads(
+    model.bookingEvents, model.touchTimes, T0 - DAY, T0 + DAY,
+  );
+  assert.equal(unworked.count, 1);
+  assert.equal(unworked.unlinked, 1);
+  assert.equal(unworked.bySource.get('LSA'), 1);
+  assert.equal(unworked.bySource.get('Other'), undefined);
+  assert.equal(model.episodes.length, 1);
+  assert.equal(model.episodes[0].customerId, 970);
+  assert.equal(model.episodes[0].firstAt, T0);
+
+  const { team, rows } = people({
+    calls: [
+      call({ type: 'Unbooked', at: T0, agent: 1, customer: 980, from: '8045559800' }),
+      call({
+        type: 'Unbooked', at: T0 + HOUR, agent: 1, customer: 981,
+        outbound: true, to: '8045559801',
+      }),
+    ],
+    bookings: [
+      booking({ at: T0 - 2 * HOUR, id: 801, source: 'Internet Search' }),
+    ],
+    crmLeads: [crmLead({ at: T0 - 2 * HOUR, customer: 981, bookingId: 801 })],
+  });
+  const jordan = rows.find((r) => r.n === 'Jordan Hale');
+  assert.equal(jordan.leads, 2);
+  assert.equal(jordan.leadsIn, 1);
+  assert.equal(jordan.leadsOut, 1);
+  assert.equal(team.leadsIn, 1);
+  assert.equal(team.leadsOut, 1);
+  assert.equal(team.unworkedElectronic, 0);
+});
+
+test('booking contact fetches include a CRM customer and skip the cache', () => {
+  const bookings = [
+    { id: 1 }, { id: 2 }, { id: 3 }, { id: 0 },
+  ];
+  assert.deepEqual(bookingIdsNeedingContacts(bookings, new Set([3])), [1, 2]);
+  assert.deepEqual(bookingIdsNeedingContacts(bookings, new Map([[3, ['8045550100']]])), [1, 2]);
+  assert.deepEqual(customerIdsNeedingContacts([50, 50, 0, 51], new Set([50])), [51]);
+});
+
+test('a no-customer callback joins the customer through the booking phone or the customer phone', () => {
+  const callback = call({
+    type: 'Unbooked', at: T0 + 3 * HOUR, agent: 2,
+    outbound: true, to: '8045551212',
+  });
+  const model = buildLeadModel([callback], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 77, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 352364312, bookingId: 77 })],
+    bookingPhones: new Map([[77, ['8045551212']]]),
+  });
+  assert.equal(model.episodes.length, 1);
+  assert.equal(model.episodes[0].customerId, 352364312);
+  assert.equal(model.episodes[0].channel, 'out');
+  assert.equal(model.episodes[0].firstAt, T0);
+  assert.equal(model.episodes[0].firstTouchOwnerId, 2);
+  const unworked = unworkedOnlineLeads(model.bookingEvents, model.touchTimes, T0 - DAY, T0 + DAY);
+  assert.equal(unworked.count, 0);
+
+  const viaCustomer = buildLeadModel([
+    call({
+      type: 'Unbooked', at: T0 + HOUR, agent: 2,
+      outbound: true, to: '8045559999',
+    }),
+  ], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 79, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 50, bookingId: 79 })],
+    customerPhones: new Map([[50, ['8045559999']]]),
+  });
+  assert.equal(viaCustomer.episodes.length, 1);
+  assert.equal(viaCustomer.episodes[0].customerId, 50);
+  assert.equal(viaCustomer.episodes[0].firstAt, T0);
+
+  const split = buildLeadModel([
+    call({
+      type: 'Excused', at: T0 + 3 * HOUR, agent: 2,
+      outbound: true, to: '8045551212', duration: '00:02:00',
+    }),
+  ], [], T0 + DAY, {
+    bookings: [booking({ at: T0, id: 78, source: 'Angi' })],
+    crmLeads: [crmLead({ at: T0, customer: 352364312, bookingId: 78 })],
+  });
+  assert.equal(split.episodes.length, 0);
+  const still = unworkedOnlineLeads(split.bookingEvents, split.touchTimes, T0 - DAY, T0 + DAY);
+  assert.equal(still.count, 1);
+});
+
+test('merged customers are one episode, and the survivor owns the job', () => {
+  const [ep] = buildEpisodes([
+    call({ type: 'Unbooked', at: T0, agent: 1, customer: 11, from: '8045550011' }),
+  ], [
+    job({ at: T0 + HOUR, by: 2, customer: 22 }),
+  ], T0 + HOUR, {
+    customers: [
+      { id: 11, mergedToId: 22 },
+      { id: 22, mergedToId: 33 },
+      { id: 33, mergedToId: 0 },
+    ],
+  });
+  assert.equal(ep.customerId, 33);
+  assert.equal(ep.booked, true);
+  assert.equal(ep.ownerId, 2);
 });

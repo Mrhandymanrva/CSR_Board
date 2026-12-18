@@ -71,9 +71,10 @@
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
   /* People lead table: name + 11 metrics. Same panel width as before.
-     Est. booked and No cust. sit beside the 30-day rate. Leads and Booked
-     stay wide enough for the "not jobs" subhead. */
-  .gridL{display:grid;grid-template-columns:minmax(180px,1.15fr) 58px 70px 104px 96px 92px 112px 96px 68px 68px 78px 72px;align-items:center;column-gap:3px}
+     Est. booked and No cust. sit beside the 30-day rate. The Leads cell
+     carries the in/out split under the count, so that column stays wide
+     enough for "12 in · 4 out". */
+  .gridL{display:grid;grid-template-columns:minmax(168px,1.15fr) 54px 66px 118px 90px 88px 108px 90px 64px 64px 74px 68px;align-items:center;column-gap:3px}
   .gridL > *{min-width:0}
   .lbhead{font-family:var(--cond);font-size:15px;letter-spacing:.08em;text-transform:uppercase;
     color:var(--ink-3);padding:10px 0 8px;border-bottom:1px solid var(--edge);font-weight:500}
@@ -88,6 +89,11 @@
   .nm{font-family:var(--cond);font-weight:600;font-size:28px;line-height:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .nsub{font-family:var(--cond);font-size:13px;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);margin-top:3px}
   .num{font-family:var(--cond);font-weight:600;font-size:30px;text-align:center;font-variant-numeric:tabular-nums}
+  .leadcell{line-height:1}
+  .leadsplit{display:block;margin-top:2px;font-family:var(--cond);font-size:11px;font-weight:500;
+    letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)}
+  .d1 .leadsplit{font-size:10px}
+  .d2 .leadsplit{font-size:10px}
   .num.dim{color:var(--ink-2);font-weight:500}
   .num.work{color:var(--green)}
   .num.good,.pctcell b.good{color:var(--green)}
@@ -238,12 +244,12 @@
     <div class="col">
       <div class="panel" style="flex:1">
         <div class="ptitle">People <span class="rule"></span>
-          <span class="note" id="peopleNote">Booked or Unbooked calls only. A real job within 30 days converts; estimates are separate. No-customer leads stay in the rate.</span></div>
+          <span class="note" id="peopleNote">The person who booked the job owns the lead. A real job within 30 days converts.</span></div>
         <div class="gridL lbhead">
           <div>CSR</div>
           <div>Inbound</div>
           <div>Outbound</div>
-          <div>Leads<span class="subh">booked or unbooked</span></div>
+          <div>Leads<span class="subh">in · out</span></div>
           <div>Booked<span class="subh">leads, not jobs</span></div>
           <div>Closing %<span class="subh">today · settling</span></div>
           <div>30-day conv. %<span class="subh">trailing 30 days</span></div>
@@ -393,9 +399,11 @@ function render(){
      any metric is a ranking, and a stable order lets someone find their own
      line from across the room. Do not re-sort here. The team row is not a CSR. */
   const note=$('peopleNote');
+  const unworked=D.team&&D.team.unworkedElectronic;
   if(note) note.textContent = D.leadsReady===false
     ? 'Lead history is loading. Jobs booked are live. Booked is leads, not jobs.'
-    : 'Booked or Unbooked calls only. A real job within 30 days converts; estimates are separate. No-customer leads stay in the rate.';
+    : 'Booker owns the lead. A real job within 30 days converts.'
+      +(unworked!=null?' Unworked online leads, 30 days: '+unworked+'.':'');
   const ranked=D.csrs||[];
   const coord=D.coordinators||null;
   const staff=D.otherStaff||null;
@@ -411,14 +419,21 @@ function render(){
     ? `<div class="who"><div class="badge">CC</div><div><div class="nm">Client Coordinators</div><div class="nsub">Combined</div></div></div>`
     : kind==='staff'
     ? `<div class="who"><div class="badge">OS</div><div><div class="nm">Other staff</div><div class="nsub">Not the sales line</div></div></div>`
-    : `<div class="who"><div class="badge">${esc(c.i)}</div><div><div class="nm">${esc(c.n)}</div><div class="nsub">First-call owner</div></div></div>`;
+    : `<div class="who"><div class="badge">${esc(c.i)}</div><div><div class="nm">${esc(c.n)}</div><div class="nsub">Lead owner</div></div></div>`;
   const trailSub=(row,kind)=>kind!==false && row.trailBooked!=null && row.trailLeads
     ? row.trailBooked+' of '+row.trailLeads : 'trailing';
+  const leadCell=(c,kind)=>{
+    if(c.leads==null) return '<div class="num">\u2014</div>';
+    const split=c.leadsIn==null?'':`<span class="leadsplit">${c.leadsIn} in · ${c.leadsOut??0} out</span>`;
+    const open=kind==='team'&&c.unworkedElectronic!=null
+      ?`<span class="leadsplit">${c.unworkedElectronic} unworked online</span>`:'';
+    return `<div class="num leadcell">${c.leads}${split}${open}</div>`;
+  };
   const line=(c,kind)=>`<div class="gridL lbrow${kind==='team'?' teamrow':''}${kind==='coord'?' coordrow':''}${kind==='staff'?' staffrow':''}">
       ${who(c,kind)}
       <div class="num">${dash(c.inbound)}</div>
       <div class="num">${dash(c.outbound)}</div>
-      <div class="num">${dash(c.leads)}</div>
+      ${leadCell(c,kind)}
       <div class="num">${dash(c.bookedLeads)}</div>
       ${pctCell(c.closingPct,'settling')}
       ${pctCell(c.trailPct,trailSub(c,kind))}
@@ -500,8 +515,9 @@ function render(){
   /* layout B — same lead numbers, still hidden unless something shows #mainB. */
   $('cards').innerHTML=ranked.map(c=>`<div class="card">
       <div class="cardhead"><div class="badge">${esc(c.i)}</div>
-        <div><div class="nm">${esc(c.n)}</div><div class="nsub">First-call owner</div></div></div>
+        <div><div class="nm">${esc(c.n)}</div><div class="nsub">Lead owner</div></div></div>
       <div class="cardbig">${dash(c.leads)}<small> leads</small></div>
+      ${c.leadsIn==null?'':`<div class="nsub">${c.leadsIn} in · ${c.leadsOut??0} out</div>`}
       <div class="cardmeta">
         <div class="cm"><div class="lbl">Booked leads</div><div class="v">${dash(c.bookedLeads)}</div></div>
         <div class="cm"><div class="lbl">Closing</div><div class="v">${c.closingPct==null?'\u2014':c.closingPct+'%'}</div></div>

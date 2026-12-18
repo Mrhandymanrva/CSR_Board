@@ -37,6 +37,19 @@ export const EP = {
   // and paginates. (A v3 surface exists; v2 carries everything the board needs.)
   calls: { module: 'telecom', path: 'calls' },
 
+  // ── Lead triggers (hourly, with the 60-day corpus) ─────────────
+  // Bookings are the electronic inbox (Angi, Broadly voice, LSA, web).
+  // CRM leads are the lead records those bookings and calls create.
+  // Estimates are the open-estimate exclusion, not a conversion.
+  // Phones: GET bookings/{id}/contacts for every booking, and
+  // GET customers/{id}/contacts for a CRM lead's customer. Both are
+  // cached by id. Customers carry mergedToId so a merged record and
+  // the survivor count as one customer. See poll/index.js.
+  bookings: { module: 'crm', path: 'bookings' },
+  crmLeads: { module: 'crm', path: 'leads' },
+  customers: { module: 'crm', path: 'customers' },
+  estimates: { module: 'sales', path: 'estimates' },
+
   // ── Technician board ────────────────────────────────────────────
   // CONFIRMED live 2026-08-11. See TECHNICIAN BOARD note below before
   // changing any of these or the parameters that go with them.
@@ -103,6 +116,12 @@ export const CALL = {
   from: (c) => CALL.inner(c).from ?? null,
   to: (c) => CALL.inner(c).to ?? null,
   reasonId: (c) => CALL.inner(c).reason?.id ?? null,
+  reasonName: (c) => {
+    const reason = CALL.inner(c).reason;
+    if (reason == null) return '';
+    if (typeof reason === 'string') return reason.trim();
+    return String(reason.name ?? '').trim();
+  },
   customerId: (c) => CALL.inner(c).customer?.id ?? null,
   durationSecs: (c) => hhmmssToSecs(CALL.inner(c).duration),
   /** Epoch ms the call arrived. `receivedOn` is the truth; `createdOn` backs it up. */
@@ -162,6 +181,23 @@ export const PARAM = {
     jobStatus: 'jobStatus',
   },
   calls: {
+    createdOnOrAfter: 'createdOnOrAfter',
+    createdBefore: 'createdBefore',
+  },
+
+  /* Same created-on window as calls. Probe these before trusting them:
+     a misspelled name is ignored and the unfiltered corpus comes back.
+     Booking `status` is not a filter we use — Dismissed only means the
+     inbox was cleared. */
+  bookings: {
+    createdOnOrAfter: 'createdOnOrAfter',
+    createdBefore: 'createdBefore',
+  },
+  crmLeads: {
+    createdOnOrAfter: 'createdOnOrAfter',
+    createdBefore: 'createdBefore',
+  },
+  estimates: {
     createdOnOrAfter: 'createdOnOrAfter',
     createdBefore: 'createdBefore',
   },

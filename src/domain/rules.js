@@ -68,11 +68,15 @@ export function netState(n) {
 
    So there is still no per-call booking rate and no rank. Recovery stays a
    trailing customer measure. The People table (owner-approved mockup D,
-   2026-11-12, conversion tightened with Mason 2026-12-16) is that same
-   customer-level measure: one lead per customer over 30 days. It converts
-   only when a real job exists in the window — not a Booked disposition,
-   not an estimate, and not a recall. ServiceTitan's noCharge flag is
-   unreliable in this tenant and must not be used. See src/domain/leads.js. */
+   2026-11-12) is that same customer-level measure: one lead per customer
+   over 30 days. Mason tightened conversion on 2026-12-16 and the lead
+   itself on 2026-12-17: a lead is a customer who reached out (a call, or
+   a booking / CRM lead / missed call that a CSR then worked within 7
+   days). It converts only when a real job exists in the window — not a
+   Booked disposition, not an estimate, and not a recall. The person who
+   created that job owns the lead; an unconverted lead stays with the
+   first CSR who talked. ServiceTitan's noCharge flag is unreliable in
+   this tenant and must not be used. See src/domain/leads.js. */
 
 /**
  * Calls outside opening hours are not a service failure — nobody is there.
@@ -215,7 +219,9 @@ export function fmtSecs(s) {
 /* People rows (leads, closing %, jobs booked) live in src/domain/leads.js.
    `booked` on those rows is still jobs created today by createdById — a
    volume count. It is not the lead's booked flag. One lead can book several
-   jobs, and the person who owns the lead can differ from createdById. */
+   jobs. A converted lead is owned by whoever created the first real job
+   in its window; the jobs-booked column still counts every job that
+   person typed today, which is a different number. */
 
 /** Groups jobs into the BU rows shown bottom-right. */
 export function buildBuRows(bookedJobs, dispatchJobs, businessUnits) {

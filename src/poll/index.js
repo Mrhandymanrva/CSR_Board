@@ -1,9 +1,10 @@
 import { cfg, localDayWindow, localDayStart, dayLabel, localTimeLabel, localDateLabel } from '../config.js';
-import { stGetAll } from '../st/client.js';
+import { stGet, stGetAll } from '../st/client.js';
 import { EP, PARAM, CALL } from '../st/endpoints.js';
 import * as R from '../domain/rules.js';
 import { annotateInbound, reduceCalls } from '../domain/demand.js';
 import { mergeFresh, peopleForWindow, splitInboundHours } from '../domain/leads.js';
+import { phoneKey } from '../domain/phone.js';
 import { indexRcRecords } from '../rc/match.js';
 import { loadCallLog, logRcModeOnce, overflowNumbers } from '../rc/client.js';
 
@@ -111,25 +112,272 @@ async function pollCalls(offsetDays = 0) {
    the 60-second today poll — today's slice is spliced in from the calls
    and jobs that poll already fetched. pageSize 500, 40 pages: 20k rows,
    sequential, once an hour. The default 25-page cap would clip a busy
-   60-day window; this override is only for the backfill. */
-const HISTORY_DAYS = 60;
+   60-day window; this override is only for the backfill.
 
-export async function pollHistory() {
+   Bookings, CRM leads, estimates, and customer merge records ride the
+   same hour. Every booking's contact phones are fetched, and so are the
+   phones on a CRM lead's customer. Both caches are by id: only the ids
+   missing from the cache are fetched on the next hour. A callback with
+   no customer is matched to that customer by either phone. */
+const HISTORY_DAYS = 60;
+const HISTORY_PAGE = { pageSize: 500, maxPages: 40 };
+const bookingContactCache = new Map();
+const customerCache = new Map();
+const customerPhoneCache = new Map();
+
+function positiveId(id) {
+  if (id == null || id === '' || id === 0 || id === '0') return null;
+  const n = Number(id);
+  return Number.isFinite(n) ? n : null;
+}
+
+function cachedIdSet(cachedIds) {
+  if (cachedIds instanceof Set || typeof cachedIds?.has === 'function') return cachedIds;
+  return new Set(cachedIds ?? []);
+}
+
+/**
+ * Every booking still needs its contact phones, including one whose CRM
+ * lead already has a customer. The callback often has no customer of its
+ * own, and this phone is how it joins that customer's episode. Ids already
+ * in the cache — including a cached empty list — are skipped.
+ */
+export function bookingIdsNeedingContacts(bookings, cachedIds = bookingContactCache) {
+  const have = cachedIdSet(cachedIds);
+  const out = [];
+  for (const booking of bookings ?? []) {
+    const id = positiveId(booking?.id);
+    if (id == null || have.has(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+/** CRM-lead customers whose own contact phones are not cached yet. */
+export function customerIdsNeedingContacts(customerIds, cachedIds = customerPhoneCache) {
+  const have = cachedIdSet(cachedIds);
+  const out = [];
+  const seen = new Set();
+  for (const raw of customerIds ?? []) {
+    const id = positiveId(raw);
+    if (id == null || have.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function phonesFromContactRows(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const out = [];
+  const seen = new Set();
+  for (const row of list) {
+    const type = String(row?.type ?? row?.contactType ?? '').toLowerCase();
+    if (type === 'email' || type === 'fax') continue;
+    const phone = phoneKey(row?.value ?? row?.phone ?? row?.phoneNumber);
+    if (!phone || seen.has(phone)) continue;
+    seen.add(phone);
+    out.push(phone);
+  }
+  return out;
+}
+
+async function fetchContactPhones(path) {
+  let json;
+  try {
+    json = await stGet(EP.bookings.module, path, { page: 1, pageSize: 50 });
+  } catch (e) {
+    if (e.status !== 400) throw e;
+    json = await stGet(EP.bookings.module, path, {});
+  }
+  const rows = Array.isArray(json) ? json : (json?.data ?? []);
+  return phonesFromContactRows(rows);
+}
+
+/**
+ * Fetch contact phones for the ids still missing from `cache`.
+ * `pathFor` builds the ServiceTitan path. Failures are not cached, so the
+ * next hour retries them. One bad call does not drop the rest.
+ */
+async function refreshContactPhones(missing, cache, pathFor, label) {
+  console.log(`[poll] ${label}: ${missing.length} to fetch, ${cache.size} cached`);
+  const concurrency = 4;
+  const failCap = 8;
+  let cursor = 0;
+  let failed = 0;
+  let done = 0;
+  async function worker() {
+    while (cursor < missing.length && failed < failCap) {
+      const id = missing[cursor++];
+      try {
+        cache.set(id, await fetchContactPhones(pathFor(id)));
+      } catch (e) {
+        failed++;
+        console.warn(`[poll] ${label} ${id}: ${e.message}`);
+      }
+      done++;
+      if (done % 100 === 0 || done === missing.length) {
+        console.log(`[poll] ${label}: ${done}/${missing.length}`);
+      }
+    }
+  }
+  if (missing.length) {
+    await Promise.all(Array.from({ length: Math.min(concurrency, missing.length) }, () => worker()));
+  }
+  if (failed) console.warn(`[poll] ${label}: ${failed} failed, will retry next hour`);
+  return cache;
+}
+
+export async function refreshBookingPhones(bookings, cache = bookingContactCache) {
+  const missing = bookingIdsNeedingContacts(bookings, cache);
+  await refreshContactPhones(
+    missing, cache, (id) => `${EP.bookings.path}/${id}/contacts`, 'booking contacts',
+  );
+  const live = new Set((bookings ?? []).map((b) => positiveId(b?.id)).filter((id) => id != null));
+  for (const id of cache.keys()) {
+    if (!live.has(id)) cache.delete(id);
+  }
+  return cache;
+}
+
+export async function refreshCustomerPhones(customerIds, cache = customerPhoneCache) {
+  const missing = customerIdsNeedingContacts(customerIds, cache);
+  return refreshContactPhones(
+    missing, cache, (id) => `${EP.customers.path}/${id}/contacts`, 'customer contacts',
+  );
+}
+
+/**
+ * Customer records for the ids in this corpus, following mergedToId.
+ * `ids` is honoured only when every returned row was requested. A silent
+ * unfiltered response is not cached. Unknown ids are cached as not merged
+ * so the next hour does not ask again.
+ */
+export async function refreshCustomers(customerIds, cache = customerCache) {
+  const pending = customerIdsNeedingContacts(customerIds, cache);
+  const asked = new Set();
+  while (pending.length) {
+    const batch = [];
+    while (batch.length < 50 && pending.length) {
+      const id = pending.shift();
+      if (asked.has(id) || cache.has(id)) continue;
+      asked.add(id);
+      batch.push(id);
+    }
+    if (!batch.length) break;
+    const want = new Set(batch);
+    let rows = [];
+    try {
+      rows = await stGetAll(EP.customers.module, EP.customers.path, {
+        ids: batch.join(','),
+      }, { pageSize: 50, maxPages: 2 });
+    } catch (e) {
+      console.warn(`[poll] customers: ${e.message}`);
+      break;
+    }
+    const foreign = rows.some((row) => {
+      const id = positiveId(row?.id);
+      return id != null && !want.has(id);
+    });
+    if (foreign) {
+      console.warn('[poll] customers ids filter was ignored; merge follow skipped this hour');
+      break;
+    }
+    const got = new Set();
+    for (const row of rows) {
+      const id = positiveId(row?.id);
+      if (id == null) continue;
+      const mergedToId = positiveId(row?.mergedToId);
+      cache.set(id, { id, mergedToId });
+      got.add(id);
+      if (mergedToId != null && !cache.has(mergedToId) && !asked.has(mergedToId)) {
+        pending.push(mergedToId);
+      }
+    }
+    for (const id of batch) {
+      if (!got.has(id)) cache.set(id, { id, mergedToId: null });
+    }
+  }
+  return cache;
+}
+
+function corpusCustomerIds({ calls = [], jobs = [], crmLeads = [], estimates = [], bookings = [] }) {
+  const ids = new Set();
+  const add = (id) => {
+    const n = positiveId(id);
+    if (n != null) ids.add(n);
+  };
+  for (const call of calls) add(CALL.customerId(call));
+  for (const job of jobs) add(job?.customerId);
+  for (const lead of crmLeads) add(lead?.customerId);
+  for (const estimate of estimates) add(estimate?.customerId);
+  for (const booking of bookings) add(booking?.customerId);
+  return [...ids];
+}
+
+async function historyWindow(module, path, params) {
+  return stGetAll(module, path, params, HISTORY_PAGE);
+}
+
+export async function loadLeadCorpus({
+  days = HISTORY_DAYS,
+  cache = bookingContactCache,
+} = {}) {
   const w = {
-    start: localDayStart(-HISTORY_DAYS).toISOString(),
+    start: localDayStart(-days).toISOString(),
     end: localDayStart(1).toISOString(),
   };
-  const [calls, jobs] = await Promise.all([
-    stGetAll(EP.calls.module, EP.calls.path, {
+  const [calls, jobs, bookings, crmLeads, estimates] = await Promise.all([
+    historyWindow(EP.calls.module, EP.calls.path, {
       [PARAM.calls.createdOnOrAfter]: w.start,
       [PARAM.calls.createdBefore]: w.end,
-    }, { pageSize: 500, maxPages: 40 }),
-    stGetAll(EP.jobs.module, EP.jobs.path, {
+    }),
+    historyWindow(EP.jobs.module, EP.jobs.path, {
       [PARAM.jobs.createdOnOrAfter]: w.start,
       [PARAM.jobs.createdBefore]: w.end,
-    }, { pageSize: 500, maxPages: 40 }),
+    }),
+    historyWindow(EP.bookings.module, EP.bookings.path, {
+      [PARAM.bookings.createdOnOrAfter]: w.start,
+      [PARAM.bookings.createdBefore]: w.end,
+    }),
+    historyWindow(EP.crmLeads.module, EP.crmLeads.path, {
+      [PARAM.crmLeads.createdOnOrAfter]: w.start,
+      [PARAM.crmLeads.createdBefore]: w.end,
+    }),
+    historyWindow(EP.estimates.module, EP.estimates.path, {
+      [PARAM.estimates.createdOnOrAfter]: w.start,
+      [PARAM.estimates.createdBefore]: w.end,
+    }),
   ]);
-  state.history = { calls, jobs, at: Date.now() };
+  const bookingPhones = await refreshBookingPhones(bookings, cache);
+  const customers = await refreshCustomers(corpusCustomerIds({
+    calls, jobs, crmLeads, estimates, bookings,
+  }));
+  const phoneIds = new Set();
+  for (const lead of crmLeads) {
+    const id = positiveId(lead?.customerId);
+    if (id == null) continue;
+    phoneIds.add(id);
+    let cur = customers.get(id)?.mergedToId ?? null;
+    const seen = new Set([id]);
+    while (cur != null && !seen.has(cur)) {
+      phoneIds.add(cur);
+      seen.add(cur);
+      cur = customers.get(cur)?.mergedToId ?? null;
+    }
+  }
+  const customerPhones = await refreshCustomerPhones([...phoneIds]);
+  return {
+    calls, jobs, bookings, crmLeads, estimates, bookingPhones,
+    customers: [...customers.values()],
+    customerPhones,
+    window: w,
+  };
+}
+
+export async function pollHistory() {
+  const corpus = await loadLeadCorpus();
+  state.history = { ...corpus, at: Date.now() };
   if (state.today) attachPeople(state.today, 0);
 }
 
@@ -161,6 +409,12 @@ function attachPeople(day, offsetDays) {
   }
   day.people = peopleForWindow({
     calls, jobs,
+    bookings: ready ? (state.history.bookings ?? []) : [],
+    crmLeads: ready ? (state.history.crmLeads ?? []) : [],
+    estimates: ready ? (state.history.estimates ?? []) : [],
+    bookingPhones: ready ? (state.history.bookingPhones ?? null) : null,
+    customerPhones: ready ? (state.history.customerPhones ?? null) : null,
+    customers: ready ? (state.history.customers ?? []) : [],
     employees: state.refs.employees,
     dayStart, dayEnd, trailStart, trailEnd: dayEnd,
     leadsReady: ready,
