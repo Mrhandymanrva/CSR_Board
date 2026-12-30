@@ -91,11 +91,14 @@ to pin the roster.
 
 **Hiding someone from the people grid.** `CSR_HIDE_EMPLOYEE_IDS` is optional and
 empty by default. Those employees are left out of the People rows only. Their jobs
-and leads stay in the team total, and the jobs-booked KPI, net, work-jobs line, and
-ticker all read that total. A hidden id is counted only if it would have been
-counted anyway. When `CSR_EMPLOYEE_IDS` is pinned, keep the hidden ids in that list
-too — an id on the hide list but not the roster is ignored, the same as any other
-employee who is not on the roster.
+and leads stay in the CSR subtotal on the team row, and their in-hours inbound
+calls count under team in the header split. The jobs-booked KPI, net, work-jobs
+line, and ticker count every non-canceled job created today — the same set the
+business-unit rows use — including jobs typed by Client Coordinators and Other
+staff. A hidden id is counted only if it would have been counted anyway. When
+`CSR_EMPLOYEE_IDS` is pinned, keep the hidden ids in that list too — an id on the
+hide list but not the roster is ignored, the same as any other employee who is
+not on the roster.
 
 **Tokens last ~15 minutes.** `src/st/client.js` caches and refreshes 60s early, and
 de-duplicates concurrent refreshes. Don't add a second token path.
@@ -106,7 +109,8 @@ constraint that matters is pagination depth, not frequency — `stGetAll` caps a
 corpus is the exception: it asks for up to 40 pages, once an hour, not every minute.
 Booking phones and customer phones are the other exception.
 `/bookings/{id}/contacts` runs for every booking, and
-`/customers/{id}/contacts` runs for each CRM lead's customer. Both are
+`/customers/{id}/contacts` runs for every customer the lead corpus needs
+to match: jobs, estimates, calls, CRM leads, and bookings. Both are
 cached by id, and only the ids missing from that cache are fetched on the
 next hour. Do not refetch the whole set on the 60-second poll. A callback
 with no customer is matched on those phones. Customer `mergedToId` is
@@ -133,9 +137,9 @@ measured on, so change them there and nowhere else.
 | Estimates | Distinct `jobTypeId` values | Estimates are not immediately convertible revenue, and booking a free estimate is the easy way to inflate a booking rate |
 | Per-call booking rate | **DELETED 2026-07-29 — do not reinstate** | Intake-first business. See § What replaced booking rate |
 | CSR measurement | **People table: leads, closing %, jobs. No rank, no per-call rate, no target** | Owner-approved mockup D, 2026-11-12. Closing % is one lead per customer over 30 days (see `src/domain/leads.js`), not the deleted per-call rate |
-| What a lead is | One customer who asked for new work. Starts at an inbound or outbound Booked/Unbooked call, or at a trigger (ServiceTitan booking, CRM lead, or inbound Abandoned call) that a CSR works within 7 days. An inbound call with a trigger in that window starts when the customer reached out. Any other outbound call counts as that work only at 30 seconds or more, and only after a trigger. Excused with no reason, Inquiry Only, and a cold outbound call that is not Booked or Unbooked are not leads. A customer with an open job, or an estimate still Open from the last 30 days, is not a new lead. The customer key follows `mergedToId` | Mason, 2026-12-17. Thresholds live in `src/config.js` (`LEAD_TRIGGER_LOOKBACK_DAYS`, `LEAD_OUTBOUND_MIN_SECS`, `LEAD_OWNER`, and the three count flags). See `src/domain/leads.js` |
+| What a lead is | One customer who asked for new work. Starts at an inbound or outbound Booked/Unbooked call, at a trigger (ServiceTitan booking, CRM lead, or inbound Abandoned call) that a CSR works within 7 days, at an inbound call RingCentral shows a person took, or at a qualifying work job when that customer has no open lead. An inbound call with a trigger in that window starts when the customer reached out. A job-started lead starts at the job, or at the earliest related call or estimate that same local day. Any other outbound call counts as that work only at 30 seconds or more, and only after a trigger. Excused with no reason, Inquiry Only, and a cold outbound call that is not Booked or Unbooked are not leads. A customer with an open job, or an estimate still Open from the last 30 days, is not a new lead from a call. A job-started lead is blocked only when that open job or estimate is from before that local day. The customer key follows `mergedToId` | Mason, 2026-12-17, updated 2026-12-30. Thresholds live in `src/config.js` (`LEAD_TRIGGER_LOOKBACK_DAYS`, `LEAD_OUTBOUND_MIN_SECS`, `LEAD_OWNER`, and the three count flags). See `src/domain/leads.js` |
 | Lead owner | Whoever created the first non-canceled work job in the 30-day window. An estimate-only lead belongs to whoever created that estimate job. An unconverted lead stays with the first CSR who talked: the agent on the inbound lead call, or the caller on the outbound follow-up. In/Out is that first touch. Client Coordinators keep their row | Mason, 2026-12-17, option A2. `LEAD_OWNER=first` is the previous rule |
-| Lead converted | A non-canceled job for that customer, from 15 minutes before the lead start through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used, and an invoice of $0 is not a substitute | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Same rule for today's Booked column and closing %. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out |
+| Lead converted | A non-canceled job for that customer, from 15 minutes before the lead start through 30 days after, that is not an estimate type or a recall (`recallForId` other than 0). A Booked call does not count by itself. Estimate-only leads are a separate count beside the 30-day rate. Leads with no customer stay in the denominator and are counted on the row. ServiceTitan's `noCharge` flag is unreliable in this tenant and must not be used, and an invoice of $0 is not a substitute. Today's Booked column and closing % count the converting job on the day that job was created, credited to whoever created it, even if the lead started earlier. The 30-day rate still buckets by lead start | Mason, 2026-12-16. Canceled-only Booked calls and estimate jobs were inflating the rate. Corrected 2026-12-17: `noCharge` was set on about half of real paid jobs and was throwing those bookings out. Booked-today moved to the job's created day on 2026-12-30 |
 | Unworked online leads | Team figure. Bookings in the trailing 30 days with no CSR follow-up from 1 day before the booking through 7 days after, one customer each. A booking with no phone and no customer is not in the count | Mason, 2026-12-17. About 1 in 4 electronic leads was getting no call |
 | CSR row contents | Inbound, outbound, leads (with in/out), booked leads, closing % (today, still settling), trailing 30-day conversion, estimate-booked leads, no-customer leads, unbooked, jobs booked, estimates, plus a team total and the unworked-online figure | Not-a-lead is still counted for lead math and is not a column. Jobs booked stay `createdById`. Inbound and outbound call columns are today's external phone calls: see below |
 | CSR row order | **Alphabetical**, from the server | Sorting by any metric is a ranking. Stable order also lets someone find their own line from across the room |
@@ -241,16 +245,17 @@ not a ranking and not a per-call booking rate.
 
 The window is the board's local day (`America/New_York` via `TZ`), including
 after hours. The "Inbound calls (in hours)" tile stays business hours only,
-and its subtitle splits that total into team (displayed CSR roster),
-coordinators (Claire, Ivie, Paul), other staff (Amy, Carli, Lyra, and whoever
-`OTHER_STAFF_EMPLOYEE_IDS` names), unattributed, and missed. Those five add
-up to the tile. A hidden CSR stays in the Team total and off the grid; their
-in-hours calls sit in unattributed, not in Other staff. The people Inbound column can run
+and its subtitle splits that total into team (CSR roster, including anyone
+`CSR_HIDE_EMPLOYEE_IDS` hides from the grid), coordinators (Claire, Ivie, Paul),
+other staff (Amy, Carli, Lyra, and whoever `OTHER_STAFF_EMPLOYEE_IDS` names),
+sent to Broadly, unattributed, and missed. Those six add up to the tile.
+A hidden CSR stays in the CSR subtotal and off the grid; their in-hours calls
+count under team, not in Other staff and not in unattributed. Unattributed is
+only a call with nobody to credit. The people Inbound column can run
 ahead of the in-hours figures once calls arrive outside open hours. Not-a-lead calls are
 still tallied (`notLead` on the row) because lead math uses that count; the
 column is not on the TV. Team totals add the roster, including anyone
-`CSR_HIDE_EMPLOYEE_IDS` hides from the grid. The header's team answered does
-not — a hidden person is "answered by others". Phone time stays off.
+`CSR_HIDE_EMPLOYEE_IDS` hides from the grid. Phone time stays off.
 
 **A CSR showing zero leads is often correct.** Some enter jobs and rarely take a
 Booked or Unbooked call. Before assuming an attribution bug, check the raw calls —

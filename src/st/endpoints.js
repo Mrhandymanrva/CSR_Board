@@ -42,9 +42,9 @@ export const EP = {
   // CRM leads are the lead records those bookings and calls create.
   // Estimates are the open-estimate exclusion, not a conversion.
   // Phones: GET bookings/{id}/contacts for every booking, and
-  // GET customers/{id}/contacts for a CRM lead's customer. Both are
-  // cached by id. Customers carry mergedToId so a merged record and
-  // the survivor count as one customer. See poll/index.js.
+  // GET customers/{id}/contacts for every customer the corpus needs to
+  // match. Both are cached by id. Customers carry mergedToId so a merged
+  // record and the survivor count as one customer. See poll/index.js.
   bookings: { module: 'crm', path: 'bookings' },
   crmLeads: { module: 'crm', path: 'leads' },
   customers: { module: 'crm', path: 'customers' },

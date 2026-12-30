@@ -116,9 +116,10 @@ async function pollCalls(offsetDays = 0) {
 
    Bookings, CRM leads, estimates, and customer merge records ride the
    same hour. Every booking's contact phones are fetched, and so are the
-   phones on a CRM lead's customer. Both caches are by id: only the ids
-   missing from the cache are fetched on the next hour. A callback with
-   no customer is matched to that customer by either phone. */
+   phones on every customer in the corpus (jobs, estimates, calls, CRM
+   leads, bookings). Both caches are by id: only the ids missing from
+   the cache are fetched on the next hour. A callback with no customer
+   is matched to that customer by either phone. */
 const HISTORY_DAYS = 60;
 const HISTORY_PAGE = { pageSize: 500, maxPages: 40 };
 const bookingContactCache = new Map();
@@ -354,8 +355,10 @@ export async function loadLeadCorpus({
     calls, jobs, crmLeads, estimates, bookings,
   }));
   const phoneIds = new Set();
-  for (const lead of crmLeads) {
-    const id = positiveId(lead?.customerId);
+  for (const raw of corpusCustomerIds({
+    calls, jobs, crmLeads, estimates, bookings,
+  })) {
+    const id = positiveId(raw);
     if (id == null) continue;
     phoneIds.add(id);
     let cur = customers.get(id)?.mergedToId ?? null;
@@ -584,11 +587,17 @@ export function snapshot(day = state.today, offsetDays = 0) {
   const csrs = people.rows ?? [];
 
   const bus = R.buildBuRows(booked, dispatch, state.refs.businessUnits);
+  /* Company jobs booked: every non-canceled job created today. Same set
+     the business-unit rows use. `team.booked` is the CSR subtotal and
+     leaves out coordinators and other staff. */
+  const jobsBooked = booked.length;
+  const jobsEst = booked.reduce((n, j) => n + (R.isEstimate(j) ? 1 : 0), 0);
   /* In-hours split.
-     teamAnswered + coordinatorsAnswered + otherStaffAnswered + unattributed
-     + missedCalls === callsHandled.
-     Team is the displayed CSR roster. Coordinators and other staff are the
-     rollup rows. The people column is the whole local day and can be higher
+     teamAnswered + coordinatorsAnswered + otherStaffAnswered + broadlyInbound
+     + unattributed + missedCalls === callsHandled.
+     Team is the CSR roster, including anyone hidden from the people grid.
+     Coordinators and other staff are the rollup rows. Broadly is named
+     on its own. The people column is the whole local day and can be higher
      once calls arrive outside open hours. */
   const split = calls.ok ? splitInboundHours(day.rawCalls ?? []) : null;
 
@@ -618,8 +627,11 @@ export function snapshot(day = state.today, offsetDays = 0) {
     teamAnswered: split?.teamAnswered ?? null,
     coordinatorsAnswered: split?.coordinators ?? null,
     otherStaffAnswered: split?.otherStaff ?? null,
+    broadlyInbound: split?.broadly ?? null,
     unattributed: split?.unattributed ?? null,
     missedCalls: split?.missed ?? null,
+    jobsBooked,
+    jobsEst,
     outbound: calls.outbound,
     afterHours: calls.afterHours,
     avgCall: R.fmtSecs(calls.avgCallSecs),
@@ -644,17 +656,19 @@ export function snapshot(day = state.today, offsetDays = 0) {
     team: people.team,
     bus,
     week: state.week,
-    ticker: buildTicker({ team: people.team, bus, week: state.week, churn, calls, recovery: state.recovery }),
+    ticker: buildTicker({
+      jobsBooked, jobsEst, bus, week: state.week, churn, calls, recovery: state.recovery,
+    }),
   };
 }
 
 /* Ticker lines are generated, not hand-written: the board should always
-   be saying something true about the current numbers. Totals come from
-   `team`, which still includes anyone hidden from the people grid. */
-function buildTicker({ team, bus, week, churn, calls, recovery }) {
+   be saying something true about the current numbers. Job totals are
+   every non-canceled job created today, the same set the BU rows use. */
+function buildTicker({ jobsBooked, jobsEst, bus, week, churn, calls, recovery }) {
   const bits = [];
-  const totalBooked = team?.booked ?? 0;
-  const totalEst = team?.est ?? 0;
+  const totalBooked = jobsBooked ?? 0;
+  const totalEst = jobsEst ?? 0;
 
   /* The old ticker named the CSR with the highest estimate share. That was a
      dispatch-first reflex — booking an estimate is the correct outcome of an
