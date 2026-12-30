@@ -112,9 +112,12 @@ Booking phones and customer phones are the other exception.
 `/customers/{id}/contacts` runs for every customer the lead corpus needs
 to match: jobs, estimates, calls, CRM leads, and bookings. Both are
 cached by id, and only the ids missing from that cache are fetched on the
-next hour. Do not refetch the whole set on the 60-second poll. A callback
-with no customer is matched on those phones. Customer `mergedToId` is
-followed when the episode key is chosen.
+next hour. A 404 or a 409 "not active" is cached as no contacts and does
+not count toward the stop limit. Only consecutive transient failures
+(network, 429, 5xx) halt the rest of that hour's load. Do not refetch the
+whole set on the 60-second poll. A callback with no customer is matched
+on those phones. Customer `mergedToId` is followed when the episode key
+is chosen.
 
 **RingCentral is optional and server-side.** `CC_RC_LOG_URL` + `CC_RC_LOG_KEY`, or
 else `RC_CLIENT_ID` + `RC_CLIENT_SECRET` + `RC_JWT`. Unset means ServiceTitan-only

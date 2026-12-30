@@ -183,38 +183,69 @@ function phonesFromContactRows(rows) {
   return out;
 }
 
-async function fetchContactPhones(path) {
+async function fetchContactPhones(path, get = stGet) {
   let json;
   try {
-    json = await stGet(EP.bookings.module, path, { page: 1, pageSize: 50 });
+    json = await get(EP.bookings.module, path, { page: 1, pageSize: 50 });
   } catch (e) {
     if (e.status !== 400) throw e;
-    json = await stGet(EP.bookings.module, path, {});
+    json = await get(EP.bookings.module, path, {});
   }
   const rows = Array.isArray(json) ? json : (json?.data ?? []);
   return phonesFromContactRows(rows);
 }
 
+/** Inactive or missing customers will not start working next hour. */
+export function isPermanentContactSkip(err) {
+  const status = err?.status;
+  if (status === 404) return true;
+  return status === 409 && /not active/i.test(String(err?.message ?? ''));
+}
+
+/** Network errors, and 429 / 5xx after the client has already retried. */
+export function isTransientContactFailure(err) {
+  const status = err?.status;
+  if (status == null) return true;
+  return status === 429 || status >= 500;
+}
+
 /**
  * Fetch contact phones for the ids still missing from `cache`.
- * `pathFor` builds the ServiceTitan path. Failures are not cached, so the
- * next hour retries them. One bad call does not drop the rest.
+ * `pathFor` builds the ServiceTitan path. A 404 or inactive 409 is cached
+ * as no contacts so the next hour does not ask again. Only consecutive
+ * transient failures stop the load; a scattered miss does not.
  */
-async function refreshContactPhones(missing, cache, pathFor, label) {
+async function refreshContactPhones(missing, cache, pathFor, label, {
+  get = stGet,
+  skippedInactive = 0,
+} = {}) {
   console.log(`[poll] ${label}: ${missing.length} to fetch, ${cache.size} cached`);
   const concurrency = 4;
   const failCap = 8;
   let cursor = 0;
+  let consecutive = 0;
+  let loaded = 0;
+  let skipped = skippedInactive;
   let failed = 0;
   let done = 0;
   async function worker() {
-    while (cursor < missing.length && failed < failCap) {
+    while (cursor < missing.length && consecutive < failCap) {
       const id = missing[cursor++];
       try {
-        cache.set(id, await fetchContactPhones(pathFor(id)));
+        cache.set(id, await fetchContactPhones(pathFor(id), get));
+        consecutive = 0;
+        loaded++;
       } catch (e) {
-        failed++;
-        console.warn(`[poll] ${label} ${id}: ${e.message}`);
+        if (isPermanentContactSkip(e)) {
+          cache.set(id, []);
+          consecutive = 0;
+          skipped++;
+          console.warn(`[poll] ${label} ${id}: skipped (${e.message})`);
+        } else {
+          failed++;
+          if (isTransientContactFailure(e)) consecutive++;
+          console.warn(`[poll] ${label} ${id}: ${e.message}`);
+        }
       }
       done++;
       if (done % 100 === 0 || done === missing.length) {
@@ -225,14 +256,15 @@ async function refreshContactPhones(missing, cache, pathFor, label) {
   if (missing.length) {
     await Promise.all(Array.from({ length: Math.min(concurrency, missing.length) }, () => worker()));
   }
+  console.log(`[poll] ${label}: loaded ${loaded}, skipped inactive ${skipped}, failed ${failed}`);
   if (failed) console.warn(`[poll] ${label}: ${failed} failed, will retry next hour`);
   return cache;
 }
 
-export async function refreshBookingPhones(bookings, cache = bookingContactCache) {
+export async function refreshBookingPhones(bookings, cache = bookingContactCache, opts = {}) {
   const missing = bookingIdsNeedingContacts(bookings, cache);
   await refreshContactPhones(
-    missing, cache, (id) => `${EP.bookings.path}/${id}/contacts`, 'booking contacts',
+    missing, cache, (id) => `${EP.bookings.path}/${id}/contacts`, 'booking contacts', opts,
   );
   const live = new Set((bookings ?? []).map((b) => positiveId(b?.id)).filter((id) => id != null));
   for (const id of cache.keys()) {
@@ -241,10 +273,26 @@ export async function refreshBookingPhones(bookings, cache = bookingContactCache
   return cache;
 }
 
-export async function refreshCustomerPhones(customerIds, cache = customerPhoneCache) {
-  const missing = customerIdsNeedingContacts(customerIds, cache);
+export async function refreshCustomerPhones(
+  customerIds,
+  cache = customerPhoneCache,
+  customers = customerCache,
+  opts = {},
+) {
+  const missing = [];
+  let skippedInactive = 0;
+  for (const id of customerIdsNeedingContacts(customerIds, cache)) {
+    const rec = customers.get(id) ?? customers.get(String(id));
+    if (rec && rec.active === false) {
+      cache.set(id, []);
+      skippedInactive++;
+      continue;
+    }
+    missing.push(id);
+  }
   return refreshContactPhones(
     missing, cache, (id) => `${EP.customers.path}/${id}/contacts`, 'customer contacts',
+    { ...opts, skippedInactive },
   );
 }
 
@@ -289,7 +337,7 @@ export async function refreshCustomers(customerIds, cache = customerCache) {
       const id = positiveId(row?.id);
       if (id == null) continue;
       const mergedToId = positiveId(row?.mergedToId);
-      cache.set(id, { id, mergedToId });
+      cache.set(id, { id, mergedToId, active: row?.active !== false });
       got.add(id);
       if (mergedToId != null && !cache.has(mergedToId) && !asked.has(mergedToId)) {
         pending.push(mergedToId);
@@ -369,7 +417,7 @@ export async function loadLeadCorpus({
       cur = customers.get(cur)?.mergedToId ?? null;
     }
   }
-  const customerPhones = await refreshCustomerPhones([...phoneIds]);
+  const customerPhones = await refreshCustomerPhones([...phoneIds], customerPhoneCache, customers);
   return {
     calls, jobs, bookings, crmLeads, estimates, bookingPhones,
     customers: [...customers.values()],
