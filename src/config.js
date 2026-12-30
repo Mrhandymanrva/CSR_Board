@@ -67,10 +67,12 @@ export const cfg = {
     avgTicket: int('AVG_TICKET_USD', 520),
     estimateJobTypeIds: ids('ESTIMATE_JOB_TYPE_IDS'),
     csrEmployeeIds: ids('CSR_EMPLOYEE_IDS'),
-    /* Omitted from the people grid only. Still accumulated into the team
-       total, which is what the jobs-booked KPI, net, and ticker read.
-       Counted only when the roster would have counted them: if
-       CSR_EMPLOYEE_IDS is pinned, a hidden id has to be in that list too. */
+    /* Omitted from the people grid only. Still accumulated into the CSR
+       subtotal on the team row, and counted under team in the inbound
+       split. Company jobs booked, net, and the ticker count every
+       non-canceled job created today. Counted only when the roster would
+       have counted them: if CSR_EMPLOYEE_IDS is pinned, a hidden id has
+       to be in that list too. */
     csrHideEmployeeIds: ids('CSR_HIDE_EMPLOYEE_IDS'),
     opportunityCallReasonIds: ids('OPPORTUNITY_CALL_REASON_IDS'),
     statusSource: process.env.STATUS_SOURCE || 'none',

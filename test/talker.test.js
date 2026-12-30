@@ -118,6 +118,11 @@ function row(rows, name) {
   return rows.find((r) => r.n === name);
 }
 
+function splitSum(split) {
+  return split.teamAnswered + split.coordinators + split.otherStaff
+    + split.broadly + split.unattributed + split.missed;
+}
+
 test('the committed extension map is the originating office, and a blank override keeps it', () => {
   const prev = process.env.RC_EXT_TO_EMPLOYEE_IDS;
   try {
@@ -397,10 +402,7 @@ test('in-hours header split reconciles, and after-hours credit stays on the peop
   const tally = reduceCalls(raw, { rcEnabled: true });
   assert.equal(split.total, tally.handled);
   assert.equal(split.missed, tally.abandoned);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 
   const { rows, team, coordinators } = people(raw, roster);
   const cherie = row(rows, 'Cherie McKesson');
@@ -415,16 +417,14 @@ test('in-hours header split reconciles, and after-hours credit stays on the peop
   assert.equal(split.teamAnswered, 2);
   assert.equal(split.coordinators, 1);
   assert.equal(split.otherStaff, 0);
-  assert.equal(split.unattributed, 3);
+  assert.equal(split.broadly, 1);
+  assert.equal(split.unattributed, 2);
   assert.equal(split.missed, 1);
   assert.equal(split.teamAnswered, cherie.inbound + kris.inbound - 1);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    tally.handled,
-  );
+  assert.equal(splitSum(split), tally.handled);
 });
 
-test('a hidden employee is answered by others, and still in the people team total', () => {
+test('a hidden employee stays under team in the inbound split, and in the people team total', () => {
   const call = stCall({ from: '8045559301', type: 'Abandoned' });
   annotateInbound([call], indexRcRecords([
     rcSession({
@@ -438,15 +438,13 @@ test('a hidden employee is answered by others, and still in the people team tota
   assert.deepEqual(rows.map((r) => r.n), ['Cherie McKesson']);
   assert.equal(team.inbound, 1);
   const split = splitInboundHours([call], roster);
-  assert.equal(split.teamAnswered, 0);
+  assert.equal(split.teamAnswered, 1);
   assert.equal(split.otherStaff, 0);
-  assert.equal(split.unattributed, 1);
+  assert.equal(split.broadly, 0);
+  assert.equal(split.unattributed, 0);
   assert.equal(split.missed, 0);
   assert.equal(split.coordinators, 0);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 });
 
 test('the override map is what volume credit uses', () => {
@@ -589,12 +587,10 @@ test('coordinators are Claire, Ivie, and Paul; Lyra is other staff; CSR rows sta
   assert.equal(split.teamAnswered, 1);
   assert.equal(split.coordinators, 2);
   assert.equal(split.otherStaff, 1);
+  assert.equal(split.broadly, 0);
   assert.equal(split.unattributed, 1);
   assert.equal(split.missed, 0);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 });
 
 test('a CSR who is also listed as a coordinator keeps their own row', () => {
@@ -631,12 +627,10 @@ test('a queue-only accept is a miss, credited to nobody', () => {
   assert.equal(split.coordinators, 0);
   assert.equal(split.teamAnswered, 0);
   assert.equal(split.otherStaff, 0);
+  assert.equal(split.broadly, 0);
   assert.equal(split.unattributed, 0);
   assert.equal(split.missed, 1);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 });
 
 test('Carli on extension 104 joins other staff; Wes on 116 stays unmapped', () => {
@@ -662,11 +656,9 @@ test('Carli on extension 104 joins other staff; Wes on 116 stays unmapped', () =
   const split = splitInboundHours([carli, wes], { csrIds: [CHERIE] });
   assert.equal(split.otherStaff, 1);
   assert.equal(split.coordinators, 0);
+  assert.equal(split.broadly, 0);
   assert.equal(split.unattributed, 1);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 });
 
 test('a forwarded Ring Directly leg credits the person named on it', () => {
@@ -847,11 +839,9 @@ test('one session matched to two ServiceTitan rows credits the agent once', () =
   const split = splitInboundHours([excused, unbooked], { csrIds: [CHERIE, KRIS] });
   assert.equal(split.teamAnswered, 1);
   assert.equal(split.missed, 0);
+  assert.equal(split.broadly, 0);
   assert.equal(split.unattributed, 1);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(splitSum(split), split.total);
 });
 
 test('a department accept does not inherit an extension that was only ringing', () => {
@@ -1004,12 +994,10 @@ test('a hidden CSR stays in the team total and is not copied onto other staff', 
   assert.equal(team.inbound, 1);
   assert.equal(otherStaff.inbound, 0);
   const split = splitInboundHours([call], roster);
-  assert.equal(split.teamAnswered, 0);
+  assert.equal(split.teamAnswered, 1);
   assert.equal(split.otherStaff, 0);
   assert.equal(split.coordinators, 0);
-  assert.equal(split.unattributed, 1);
-  assert.equal(
-    split.teamAnswered + split.coordinators + split.otherStaff + split.unattributed + split.missed,
-    split.total,
-  );
+  assert.equal(split.broadly, 0);
+  assert.equal(split.unattributed, 0);
+  assert.equal(splitSum(split), split.total);
 });

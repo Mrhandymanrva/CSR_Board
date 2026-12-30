@@ -1,4 +1,6 @@
-import { ccCoordinatorEmployeeIds, cfg, otherStaffEmployeeIds, rcExtensionEmployeeId } from '../config.js';
+import {
+  ccCoordinatorEmployeeIds, cfg, localDayKey, localDayStart, otherStaffEmployeeIds, rcExtensionEmployeeId,
+} from '../config.js';
 import { CALL, CALL_TYPE } from '../st/endpoints.js';
 import { externalPhone, farPartyExternal } from './phone.js';
 import {
@@ -18,10 +20,19 @@ import {
  *   (b) a trigger followed within LEAD_TRIGGER_LOOKBACK_DAYS by a CSR
  *       touch. Triggers are a ServiceTitan booking, a CRM lead record,
  *       or an inbound Abandoned call. A touch is an outbound call of at
- *       least LEAD_OUTBOUND_MIN_SECS, or a Booked/Unbooked call.
+ *       least LEAD_OUTBOUND_MIN_SECS, a Booked/Unbooked call, or an
+ *       inbound call RingCentral shows a person took for 10 seconds or
+ *       more, even when ServiceTitan left it Abandoned.
+ *   (c) a qualifying work job for a customer with no open lead in the
+ *       30-day window. The lead starts at that job, or at the earliest
+ *       related call or estimate that same local day, and counts as
+ *       converted. An open job or estimate from before that day still
+ *       blocks it. An estimate created and sold the same day does not.
  * For (b), and for an inbound Booked/Unbooked call that has a trigger
  * in that window, the clock starts when the customer reached out, not
  * when we called. The 30-day conversion window runs from that start.
+ * Today's Booked column counts the converting job's created day, not
+ * the day the lead started.
  *
  * Not a lead, unless the matching config flag is turned on:
  *   - NotLead and Excused, including "Inquiry Only" and Excused with no
@@ -198,7 +209,13 @@ function inboundLeadTouch(call, rules) {
   }
   if (rules.countExcusedNoReason && isExcusedNoReason(call)) return true;
   if (rules.countInquiryOnly && isInquiryOnly(call)) return true;
-  return false;
+  /* RingCentral answered: a person took it. ServiceTitan may still say
+     Abandoned, and the row may have no customer. Phone matching joins it. */
+  if (!farPartyExternal(call) || call?._rc?.answered !== true || !isAnswered(call)) return false;
+  if (type === CALL_TYPE.NOT_LEAD) return false;
+  if (type === CALL_TYPE.EXCUSED) return rules.countExcusedNoReason && isExcusedNoReason(call);
+  if (isInquiryOnly(call) && !rules.countInquiryOnly) return false;
+  return true;
 }
 
 function isBookedOrUnbooked(call) {
@@ -437,11 +454,12 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
       t,
       dir: inbound ? 'in' : 'out',
       kind: inbound ? 'in' : 'out',
-      /* Booked/Unbooked starts a lead with no trigger. Other outbound
-         calls only attach to one. An inbound lead still dates back to
-         a trigger in the lookback, because that check comes first. */
+      /* Booked/Unbooked, and an inbound call a person actually took,
+         start a lead with no trigger. Other outbound calls only attach
+         to one. An inbound lead still dates back to a trigger in the
+         lookback, because that check comes first. */
       startsAlone: Boolean(inbound || directOut),
-      agentId: positiveId(callAgentId(call)),
+      agentId: positiveId(inbound ? (volumeAgentId(call) ?? callAgentId(call)) : callAgentId(call)),
       customerId: ident.customerId,
       call,
       id: positiveId(call.id) ?? 0,
@@ -553,6 +571,105 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
     }
   }
 
+  /* A qualifying work job with no open lead starts a converted lead.
+     Follow-on work is excluded when an open job or estimate existed
+     before that local day. Same-day estimates, including one sold that
+     day, do not count as prior. */
+  const workJobs = [];
+  for (const job of jobs ?? []) {
+    if (isCancelled(job) || leadJobKind(job) !== 'work') continue;
+    const cust = custId(job?.customerId);
+    const t = timeOf(job?.createdOn);
+    if (cust == null || t == null) continue;
+    workJobs.push({ job, cust, t, id: positiveId(job.id) ?? 0 });
+  }
+  workJobs.sort((a, b) => a.t - b.t || a.id - b.id);
+  const openLeadAt = (customerId, t) => episodes.some((ep) => (
+    ep.customerId === customerId
+    && t >= ep.firstAt - JOB_GRACE_MS
+    && t <= ep.firstAt + LEAD_WINDOW_MS
+  ));
+  const blockedBeforeDay = (customerId, moment) => {
+    const startOfDay = localDayStart(0, new Date(moment)).getTime();
+    for (const job of jobsByCustomer.get(customerId) ?? []) {
+      if (jobBlocks(job, startOfDay)) return 'job';
+    }
+    for (const est of estimatesByCustomer.get(customerId) ?? []) {
+      if (estimateBlocks(est, startOfDay)) return 'estimate';
+    }
+    return null;
+  };
+  const jobLeadStart = (customerId, jobTime) => {
+    const day = localDayKey(new Date(jobTime));
+    let start = jobTime;
+    let channel = 'in';
+    let firstCallAt = null;
+    for (const call of calls ?? []) {
+      const ident = callIdentity(call);
+      if (ident?.customerId !== customerId) continue;
+      const ct = CALL.receivedAt(call);
+      if (ct == null || localDayKey(new Date(ct)) !== day) continue;
+      if (ct < start) start = ct;
+      if (firstCallAt == null || ct < firstCallAt) {
+        firstCallAt = ct;
+        channel = callDirection(call) === 'out' ? 'out' : 'in';
+      }
+    }
+    for (const est of estimatesByCustomer.get(customerId) ?? []) {
+      const et = timeOf(est?.createdOn);
+      if (et == null || localDayKey(new Date(et)) !== day) continue;
+      if (et < start) start = et;
+    }
+    return { start, channel };
+  };
+  for (const { job, cust, t } of workJobs) {
+    if (openLeadAt(cust, t)) continue;
+    const block = blockedBeforeDay(cust, t);
+    if (block) {
+      if (block === 'job') exclusions.openJob++;
+      else exclusions.openEstimate++;
+      continue;
+    }
+    const { start, channel } = jobLeadStart(cust, t);
+    const ownerId = positiveId(job.createdById);
+    episodes.push({
+      key: `c:${cust}`,
+      firstAt: start,
+      calls: [],
+      touches: [],
+      channel,
+      firstTouchOwnerId: ownerId,
+      ownerId,
+      customerId: cust,
+    });
+  }
+
+  /* A call lead and a job lead for the same customer inside one 30-day
+     window are one lead. Keep the earlier start. */
+  episodes.sort((a, b) => a.firstAt - b.firstAt || String(a.key).localeCompare(String(b.key)));
+  const merged = [];
+  for (const ep of episodes) {
+    const prev = [...merged].reverse().find((other) => (
+      ep.customerId != null
+      && other.customerId === ep.customerId
+      && ep.firstAt <= other.firstAt + LEAD_WINDOW_MS
+      && other.firstAt <= ep.firstAt + LEAD_WINDOW_MS
+    ));
+    if (!prev) {
+      merged.push(ep);
+      continue;
+    }
+    if (ep.firstAt < prev.firstAt) {
+      prev.firstAt = ep.firstAt;
+      prev.channel = ep.channel;
+      prev.firstTouchOwnerId = ep.firstTouchOwnerId;
+    }
+    prev.calls.push(...ep.calls);
+    prev.touches.push(...ep.touches);
+  }
+  episodes.length = 0;
+  episodes.push(...merged);
+
   for (const ep of episodes) {
     const custJobs = ep.customerId != null ? (jobsByCustomer.get(ep.customerId) ?? []) : [];
     const windowStart = ep.firstAt - JOB_GRACE_MS;
@@ -576,6 +693,8 @@ export function buildLeadModel(calls, jobs, now = Date.now(), extras = {}) {
     /* Disposition is not a conversion. A Booked call whose only job was
        canceled, or that never produced a job, stays open. */
     ep.booked = ep.bookedByJob;
+    ep.convertedAt = work[0]?.t ?? null;
+    ep.convertedById = work[0]?.createdById ?? null;
     ep.estimateOnly = !ep.booked && estimateJobs.length > 0;
     if (rules.owner === 'closer') {
       const source = work[0] || (ep.estimateOnly ? estimateJobs[0] : null);
@@ -732,15 +851,15 @@ export function otherStaffMemberIds(otherStaffIds, csrIds, coordinatorIds = null
 
 /**
  * In-hours inbound, split so the header adds up.
- * team + coordinators + other staff + unattributed + missed = every
- * in-hours inbound row.
+ * team + coordinators + other staff + broadly + unattributed + missed =
+ * every in-hours inbound row.
  *
- * Team is the displayed CSR roster (CSR_EMPLOYEE_IDS minus hidden).
- * Coordinators and other staff are the two rollup rows. Unattributed is
- * what remains: a hidden CSR (still inside the Team total, not on a row),
- * a call with nobody to credit, a forward to Broadly, an
- * extension-to-extension call. The people column is the whole local day, so
- * after hours it can run ahead of these in-hours figures.
+ * Team is the CSR roster, including anyone CSR_HIDE_EMPLOYEE_IDS hides
+ * from the people grid. Coordinators and other staff are the two rollup
+ * rows. Broadly is a forward nobody here took. Unattributed is what
+ * remains: a call with nobody to credit, or an extension-to-extension
+ * call. The people column is the whole local day, so after hours it can
+ * run ahead of these in-hours figures.
  */
 export function splitInboundHours(calls, {
   csrIds = null,
@@ -749,15 +868,11 @@ export function splitInboundHours(calls, {
   otherStaffIds = null,
 } = {}) {
   const want = (csrIds ?? cfg.rules.csrEmployeeIds).map(numId).filter((id) => id != null);
-  const hide = new Set(
-    (hideIds ?? cfg.rules.csrHideEmployeeIds).map(numId).filter((id) => id != null),
-  );
   const coordinatorsSet = new Set(coordinatorMemberIds(coordinatorIds, want));
   const staffSet = new Set(otherStaffMemberIds(otherStaffIds, want, coordinatorIds));
-  const displayed = (id) => {
+  const onTeam = (id) => {
     if (id == null) return false;
     if (coordinatorsSet.has(id) || staffSet.has(id)) return false;
-    if (hide.has(id)) return false;
     if (want.length && !want.includes(id)) return false;
     return true;
   };
@@ -766,6 +881,7 @@ export function splitInboundHours(calls, {
   let teamAnswered = 0;
   let coordinators = 0;
   let otherStaff = 0;
+  let broadly = 0;
   let unattributed = 0;
   let missed = 0;
   for (const call of calls ?? []) {
@@ -775,13 +891,17 @@ export function splitInboundHours(calls, {
       missed++;
       continue;
     }
+    if (call?._rc?.broadly) {
+      broadly++;
+      continue;
+    }
     const id = isAnswered(call) && farPartyExternal(call) ? volumeAgentId(call) : null;
-    if (displayed(id)) teamAnswered++;
+    if (onTeam(id)) teamAnswered++;
     else if (id != null && coordinatorsSet.has(id)) coordinators++;
     else if (id != null && staffSet.has(id)) otherStaff++;
     else unattributed++;
   }
-  return { total, teamAnswered, coordinators, otherStaff, unattributed, missed };
+  return { total, teamAnswered, coordinators, otherStaff, broadly, unattributed, missed };
 }
 
 /**
@@ -826,13 +946,15 @@ export function tallyCallVolume(calls, dayStart, dayEnd) {
  * is pinned, a hidden person has to be in that list too.
  *
  * Coordinators and other staff are not CSR rows and are not part of `team`
- * (that total is what jobs booked, net, and the ticker read). Each list is
- * one combined row. Inbound still comes from the same talker credit.
+ * (that row is the CSR subtotal). Company jobs booked, net, and the ticker
+ * count every non-canceled job created today, including those two rows.
+ * Each list is one combined row. Inbound still comes from the same talker credit.
  */
 export function buildPeopleRows({
   employees = new Map(),
   dayEpisodes = [],
   trailingEpisodes = [],
+  bookedTodayEpisodes = [],
   notLeadByEmployee = new Map(),
   inboundByEmployee = new Map(),
   outboundByEmployee = new Map(),
@@ -844,6 +966,8 @@ export function buildPeopleRows({
   leadsReady = true,
   unworkedElectronic = null,
   exclusions = null,
+  dayStart = null,
+  dayEnd = null,
 }) {
   const want = (csrIds ?? cfg.rules.csrEmployeeIds).map(numId).filter((id) => id != null);
   const hide = new Set(
@@ -883,12 +1007,22 @@ export function buildPeopleRows({
       if (!row) continue;
       row.leads++;
       addChannel(row, ep, 'day');
-      if (ep.booked) row.bookedLeads++;
-      else row.unbooked++;
-      if (ep.inDenominator) {
-        row.rateLeads++;
-        if (ep.booked) row.rateBooked++;
-      }
+      if (ep.inDenominator) row.rateLeads++;
+    }
+    for (const ep of bookedTodayEpisodes) {
+      const row = ensure(ep.convertedById ?? ep.ownerId);
+      if (!row) continue;
+      row.bookedLeads++;
+      row.rateBooked++;
+    }
+    for (const ep of dayEpisodes) {
+      const convertedToday = ep.convertedAt != null
+        && (dayStart == null || ep.convertedAt >= dayStart)
+        && (dayEnd == null || ep.convertedAt < dayEnd);
+      if (convertedToday) continue;
+      const row = ensure(ep.ownerId);
+      if (!row) continue;
+      row.unbooked++;
     }
     for (const ep of trailingEpisodes) {
       const row = ensure(ep.ownerId);
@@ -940,7 +1074,7 @@ export function buildPeopleRows({
       bookedLeads: leadsReady ? r.bookedLeads : null,
       unbooked: leadsReady ? r.unbooked : null,
       notLead: r.notLead,
-      closingPct: leadsReady ? pctRounded(r.rateBooked, r.rateLeads) : null,
+      closingPct: leadsReady ? pctRounded(r.rateBooked, r.rateLeads || r.rateBooked) : null,
       trailPct: leadsReady ? pctRounded(r.trailBooked, r.trailLeads) : null,
       trailBooked: leadsReady ? r.trailBooked : null,
       trailLeads: leadsReady ? r.trailLeads : null,
@@ -1013,7 +1147,7 @@ export function buildPeopleRows({
       notLead: team.notLead,
       booked: team.booked,
       est: team.est,
-      closingPct: leadsReady ? pctRounded(team.rateBooked, team.rateLeads) : null,
+      closingPct: leadsReady ? pctRounded(team.rateBooked, team.rateLeads || team.rateBooked) : null,
       trailPct: leadsReady ? pctRounded(team.trailBooked, team.trailLeads) : null,
       trailBooked: leadsReady ? team.trailBooked : null,
       trailLeads: leadsReady ? team.trailLeads : null,
@@ -1068,6 +1202,7 @@ export function peopleForWindow({
 
   let dayEpisodes = [];
   let trailingEpisodes = [];
+  let bookedTodayEpisodes = [];
   let unworkedElectronic = null;
   let exclusions = null;
   if (leadsReady) {
@@ -1077,6 +1212,9 @@ export function peopleForWindow({
     const episodes = model.episodes;
     dayEpisodes = episodes.filter((ep) => ep.firstAt >= dayStart && ep.firstAt < dayEnd);
     trailingEpisodes = episodes.filter((ep) => ep.firstAt >= trailStart && ep.firstAt < trailEnd);
+    bookedTodayEpisodes = episodes.filter((ep) => (
+      ep.convertedAt != null && ep.convertedAt >= dayStart && ep.convertedAt < dayEnd
+    ));
     const unworked = unworkedOnlineLeads(model.bookingEvents, model.touchTimes, trailStart, trailEnd);
     unworkedElectronic = unworked.count;
     exclusions = { ...model.exclusions, unlinkedBookings: unworked.unlinked, unworkedBySource: unworked.bySource };
@@ -1086,6 +1224,7 @@ export function peopleForWindow({
     employees,
     dayEpisodes,
     trailingEpisodes,
+    bookedTodayEpisodes,
     notLeadByEmployee,
     inboundByEmployee: volume.inbound,
     outboundByEmployee: volume.outbound,
@@ -1097,5 +1236,7 @@ export function peopleForWindow({
     leadsReady,
     unworkedElectronic,
     exclusions,
+    dayStart,
+    dayEnd,
   });
 }

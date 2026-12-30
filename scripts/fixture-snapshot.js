@@ -2,7 +2,7 @@
  *  Figures match the approved mockup D. Not live ServiceTitan data. */
 
 /* Example figures, not live ServiceTitan data.
-   40 team + 3 coordinators + 2 other staff + 1 unattributed + 15 missed = 61. */
+   40 team + 3 coordinators + 2 other staff + 0 Broadly + 1 unattributed + 15 missed = 61. */
 const csrs = [
   { n: 'Avery Brooks', i: 'AB', inbound: 5, outbound: 2, leads: 3, leadsIn: 2, leadsOut: 1, bookedLeads: 1, closingPct: 33, trailPct: 62, trailBooked: 31, trailLeads: 50, estimateBooked: 3, noCustomer: 2, unbooked: 2, notLead: 2, booked: 3, est: 1 },
   { n: 'Casey Morgan', i: 'CM', inbound: 8, outbound: 3, leads: 4, leadsIn: 3, leadsOut: 1, bookedLeads: 2, closingPct: 50, trailPct: 55, trailBooked: 22, trailLeads: 40, estimateBooked: 4, noCustomer: 3, unbooked: 2, notLead: 3, booked: 3, est: 1 },
@@ -31,8 +31,11 @@ export const fixture = {
   teamAnswered: 40,
   coordinatorsAnswered: 3,
   otherStaffAnswered: 2,
+  broadlyInbound: 0,
   unattributed: 1,
   missedCalls: 15,
+  jobsBooked: 20,
+  jobsEst: 5,
   outbound: 12,
   afterHours: 3,
   avgCall: '4m 12s',
@@ -85,7 +88,7 @@ export const fixture = {
     unworkedElectronic: 18,
   },
   bus: [
-    { n: 'Level 1 Service', loc: 'RIC', booked: 8, disp: 14 },
+    { n: 'Level 1 Service', loc: 'RIC', booked: 10, disp: 14 },
     { n: 'Level 2 Service', loc: 'RIC', booked: 3, disp: 5 },
     { n: 'Level 1 Service', loc: 'HAM', booked: 5, disp: 8 },
     { n: 'Level 2 Service', loc: 'HAM', booked: 2, disp: 3 },
@@ -99,5 +102,5 @@ export const fixture = {
     { d: 'Wed', b: 5, r: 7 },
     { d: 'Today', b: 12, r: 18 },
   ],
-  ticker: '<b>15 callers</b> missed in hours today — text-back has them <span class="sep">◆</span> <b>22%</b> of missed callers booked within 7 days <span class="sep">◆</span> <b>Level 1 Service RIC</b> is 6 short of replacing today\'s board <span class="sep">◆</span> <b>3 cancellations</b> off today\'s board — that work has to be re-booked to hold even <span class="sep">◆</span> 7-day net −9 jobs <span class="sep">◆</span> 13 work jobs booked today · 5 estimates',
+  ticker: '<b>15 callers</b> missed in hours today — text-back has them <span class="sep">◆</span> <b>22%</b> of missed callers booked within 7 days <span class="sep">◆</span> <b>Level 1 Service RIC</b> is 4 short of replacing today\'s board <span class="sep">◆</span> <b>3 cancellations</b> off today\'s board — that work has to be re-booked to hold even <span class="sep">◆</span> 7-day net −9 jobs <span class="sep">◆</span> 15 work jobs booked today · 5 estimates',
 };

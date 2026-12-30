@@ -190,7 +190,10 @@ test('a Booked call does not convert a lead; a real job in the window does', () 
   ], [
     job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 24, completedOn: T0 - JOB_GRACE_MS, status: 'Completed' }),
   ], T0);
-  assert.equal(tooEarly[0].booked, false);
+  /* The earlier job is outside the call's grace, and it starts its own
+     converted lead. The later call joins that lead. */
+  assert.equal(tooEarly.length, 1);
+  assert.equal(tooEarly[0].booked, true);
 
   const onTheDay = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 25, from: '8045550205' }),
@@ -282,7 +285,6 @@ test('jobs booked follow createdById, not the lead owner, and estimates are flag
       job({ at: T0, by: 3, customer: 50, typeId: 1 }),
       job({ at: T0 + 1000, by: 3, customer: 50, typeId: 9 }),
       job({ at: T0 + 2000, by: 3, customer: 51, status: 'Canceled' }),
-      job({ at: T0 - 2 * DAY, by: 3, customer: 50, completedOn: T0 - DAY, status: 'Completed' }),
     ],
   });
   const riley = rows.find((r) => r.n === 'Riley Chen');
@@ -323,14 +325,16 @@ test('one lead can book two jobs, and the team rate is pooled', () => {
   });
   const jordan = rows.find((r) => r.n === 'Jordan Hale');
   assert.equal(jordan.leads, 10);
-  assert.equal(jordan.bookedLeads, 10);
+  /* Nine of those jobs land after today's window, so Booked counts only
+     the job created today. The 30-day rate still sees all ten. */
+  assert.equal(jordan.bookedLeads, 1);
   assert.equal(jordan.booked, 2);
-  assert.equal(jordan.closingPct, 100);
+  assert.equal(jordan.closingPct, 10);
   const casey = rows.find((r) => r.n === 'Casey Morgan');
   assert.equal(casey.closingPct, 0);
   assert.equal(team.leads, 11);
-  assert.equal(team.bookedLeads, 10);
-  assert.equal(team.closingPct, 91);
+  assert.equal(team.bookedLeads, 1);
+  assert.equal(team.closingPct, 9);
   assert.notEqual(team.closingPct, Math.round((100 + 0) / 2));
 });
 
@@ -434,15 +438,16 @@ test('hidden employees are absent from the grid and still inside the team total'
   assert.equal(hidden.rows.reduce((s, r) => s + r.booked, 0), 3);
   assert.equal(hidden.team.est, 1);
   assert.equal(hidden.rows.reduce((s, r) => s + r.est, 0), 0);
-  assert.equal(hidden.team.leads, 4);
+  assert.equal(hidden.team.leads, 5);
   assert.equal(hidden.rows.reduce((s, r) => s + r.leads, 0), 3);
   assert.equal(hidden.team.notLead, 1);
   assert.equal(hidden.rows.reduce((s, r) => s + r.notLead, 0), 0);
-  // Pooled with the hidden unbooked lead. The visible rows alone would be 100.
-  assert.equal(hidden.team.closingPct, 75);
-  assert.equal(hidden.team.trailBooked, 3);
-  assert.equal(hidden.team.trailLeads, 5);
-  assert.equal(hidden.team.trailPct, 60);
+  // Riley's job with no call is a fifth lead, booked today. Visible rows alone would be 100.
+  assert.equal(hidden.team.bookedLeads, 4);
+  assert.equal(hidden.team.closingPct, 80);
+  assert.equal(hidden.team.trailBooked, 4);
+  assert.equal(hidden.team.trailLeads, 6);
+  assert.equal(hidden.team.trailPct, 67);
 
   const unpinned = people({ calls, jobs, csrIds: [], hideIds: [2] });
   assert.deepEqual(unpinned.rows.map((r) => r.n), ['Casey Morgan', 'Jordan Hale']);
@@ -605,6 +610,10 @@ test('the people table shows inbound and outbound and hides not a lead', async (
   assert.match(html, /Client Coordinators/);
   assert.match(html, /Other staff/);
   assert.match(html, /unattributed/);
+  assert.match(html, /sent to Broadly/);
+  assert.match(html, /CSR subtotal/);
+  assert.match(html, /CSR roster only/);
+  assert.match(html, /jobsBooked/);
   assert.match(html, /leads, not jobs/);
   assert.match(html, /in · out/);
   assert.match(html, /c\.leadsIn/);
@@ -716,14 +725,17 @@ test('an open job blocks a new lead; a finished earlier job does not convert the
   ], [
     job({ at: T0 - 2 * HOUR, by: 1, customer: 840 }),
   ], T0);
-  assert.equal(earlierToday.length, 0);
+  /* The open job blocks a new call lead. The job itself starts a converted lead. */
+  assert.equal(earlierToday.length, 1);
+  assert.equal(earlierToday[0].booked, true);
 
   const dayBefore = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 841, from: '8045558401' }),
   ], [
     job({ at: T0 - DAY, by: 1, customer: 841 }),
   ], T0);
-  assert.equal(dayBefore.length, 0);
+  assert.equal(dayBefore.length, 1);
+  assert.equal(dayBefore[0].booked, true);
 
   const finished = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 841, from: '8045558401' }),
@@ -731,7 +743,7 @@ test('an open job blocks a new lead; a finished earlier job does not convert the
     job({ at: T0 - DAY, by: 1, customer: 841, completedOn: T0 - HOUR, status: 'Completed' }),
   ], T0);
   assert.equal(finished.length, 1);
-  assert.equal(finished[0].booked, false);
+  assert.equal(finished[0].booked, true);
 
   const during = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 842, from: '8045558402' }),
@@ -748,24 +760,25 @@ test('an open job blocks a new lead; a finished earlier job does not convert the
       completedOn: T0 - JOB_GRACE_MS, status: 'Completed',
     }),
   ], T0);
-  assert.equal(justOutside[0].booked, false);
+  assert.equal(justOutside[0].booked, true);
 
   const openStill = buildEpisodes([
     call({ type: 'Unbooked', at: T0, agent: 1, customer: 843, from: '8045558499' }),
   ], [
     job({ at: T0 - JOB_GRACE_MS - 1, by: 1, customer: 843 }),
   ], T0);
-  assert.equal(openStill.length, 0);
+  assert.equal(openStill.length, 1);
+  assert.equal(openStill[0].booked, true);
 
   const { rows } = people({
     calls: [call({ type: 'Booked', at: T0, agent: 1, customer: 844, from: '8045558404' })],
     jobs: [job({ at: T0 - 2 * HOUR, by: 1, customer: 844 })],
   });
   const jordan = rows.find((r) => r.n === 'Jordan Hale');
-  assert.equal(jordan.leads, 0);
-  assert.equal(jordan.bookedLeads, 0);
-  assert.equal(jordan.closingPct, null);
-  assert.equal(jordan.trailBooked, 0);
+  assert.equal(jordan.leads, 1);
+  assert.equal(jordan.bookedLeads, 1);
+  assert.equal(jordan.closingPct, 100);
+  assert.equal(jordan.trailBooked, 1);
   /* The job is still inside the local day, so jobs-booked counts it. */
   assert.equal(jordan.booked, 1);
 });
@@ -821,9 +834,10 @@ test('a lead with no customer cannot convert and stays in the denominator', () =
     job({ at: T0 + HOUR, by: 1, customer: 999 }),
   ];
   const eps = buildEpisodes(calls, jobs, T0 + DAY);
-  const orphans = eps.filter((ep) => ep.ownerId === 1);
+  const orphans = eps.filter((ep) => ep.ownerId === 1 && ep.noCustomer);
   assert.equal(orphans.length, 2);
   assert.equal(orphans.every((ep) => ep.noCustomer && ep.booked === false && ep.inDenominator), true);
+  assert.equal(eps.some((ep) => ep.customerId === 999 && ep.booked === true), true);
 
   const aged = buildEpisodes(
     [call({ type: 'Unbooked', at: T0, agent: 1, from: '8045558603' })],
@@ -838,23 +852,23 @@ test('a lead with no customer cannot convert and stays in the denominator', () =
   const { rows, team } = people({ calls, jobs, now: T0 + DAY });
   const jordan = rows.find((r) => r.n === 'Jordan Hale');
   const riley = rows.find((r) => r.n === 'Riley Chen');
-  assert.equal(jordan.leads, 1);
-  assert.equal(jordan.bookedLeads, 0);
-  assert.equal(jordan.closingPct, 0);
+  assert.equal(jordan.leads, 2);
+  assert.equal(jordan.bookedLeads, 1);
+  assert.equal(jordan.closingPct, 50);
   assert.equal(jordan.noCustomer, 2);
-  assert.equal(jordan.trailLeads, 2);
-  assert.equal(jordan.trailBooked, 0);
-  assert.equal(jordan.trailPct, 0);
+  assert.equal(jordan.trailLeads, 3);
+  assert.equal(jordan.trailBooked, 1);
+  assert.equal(jordan.trailPct, 33);
   assert.equal(riley.leads, 1);
   assert.equal(riley.bookedLeads, 1);
   assert.equal(riley.noCustomer, 0);
   assert.equal(riley.closingPct, 100);
   assert.equal(team.noCustomer, 2);
-  assert.equal(team.leads, 2);
-  assert.equal(team.bookedLeads, 1);
-  assert.equal(team.trailLeads, 3);
-  assert.equal(team.trailBooked, 1);
-  assert.equal(team.trailPct, 33);
+  assert.equal(team.leads, 3);
+  assert.equal(team.bookedLeads, 2);
+  assert.equal(team.trailLeads, 4);
+  assert.equal(team.trailBooked, 2);
+  assert.equal(team.trailPct, 50);
   assert.equal(team.noCustomer, rows.reduce((s, r) => s + r.noCustomer, 0));
 });
 
@@ -941,7 +955,11 @@ test('an outbound call under 30 seconds does not work a trigger', () => {
   ], [
     job({ at: T0 + HOUR, by: 1, customer: 901 }),
   ], T0 + HOUR);
-  assert.equal(episodes.length, 0);
+  /* The short callback still does not work the miss. The work job does
+     start a converted lead for that customer. */
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].booked, true);
+  assert.equal(episodes[0].ownerId, 1);
 
   const worked = buildEpisodes([
     call({ type: 'Abandoned', at: T0, from: '8045559003', customer: 902 }),
@@ -966,7 +984,10 @@ test('a cold outbound that is not Booked or Unbooked is not a lead', () => {
   ], [
     job({ at: T0, by: 1, customer: 910 }),
   ], T0);
-  assert.equal(cold.length, 0);
+  /* The cold outbound is still not a lead. The work job starts one. */
+  assert.equal(cold.length, 1);
+  assert.equal(cold[0].booked, true);
+  assert.equal(cold[0].ownerId, 1);
 
   const prev = cfg.rules.leadCountUntriggeredOutbound;
   cfg.rules.leadCountUntriggeredOutbound = true;
@@ -1271,4 +1292,105 @@ test('merged customers are one episode, and the survivor owns the job', () => {
   assert.equal(ep.customerId, 33);
   assert.equal(ep.booked, true);
   assert.equal(ep.ownerId, 2);
+});
+
+test('Booked counts on the day the converting job was created, not the lead start', () => {
+  const { rows } = people({
+    calls: [call({ type: 'Unbooked', at: T0 - DAY, agent: 1, customer: 1201, from: '8045551201' })],
+    jobs: [job({ at: T0, by: 3, customer: 1201 })],
+  });
+  const casey = rows.find((r) => r.n === 'Casey Morgan');
+  assert.equal(casey.leads, 0);
+  assert.equal(casey.bookedLeads, 1);
+  assert.equal(casey.closingPct, 100);
+  assert.equal(casey.trailBooked, 1);
+});
+
+test('an answered inbound Abandoned call with no customer books the matching job', () => {
+  const inbound = call({ type: 'Abandoned', at: T0, from: '8045553539' });
+  inbound._rc = { answered: true, missed: false, broadly: false, talkerId: 1 };
+  const episodes = buildEpisodes([inbound], [
+    job({ id: 353988209, at: T0 + HOUR, by: 1, customer: 354002356 }),
+  ], T0 + HOUR, {
+    customerPhones: new Map([[354002356, ['8045553539']]]),
+  });
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].customerId, 354002356);
+  assert.equal(episodes[0].booked, true);
+  assert.equal(episodes[0].ownerId, 1);
+  assert.equal(episodes[0].firstAt, T0);
+
+  const { rows } = people({
+    calls: [inbound],
+    jobs: [job({ id: 353988209, at: T0 + HOUR, by: 1, customer: 354002356 })],
+    customerPhones: new Map([[354002356, ['8045553539']]]),
+  });
+  const jordan = rows.find((r) => r.n === 'Jordan Hale');
+  assert.equal(jordan.leads, 1);
+  assert.equal(jordan.bookedLeads, 1);
+  assert.equal(jordan.closingPct, 100);
+});
+
+test('a same-day sold estimate does not block a job-started lead', () => {
+  const episodes = buildEpisodes([], [
+    job({ id: 353993470, at: T0, by: 2, customer: 322336048 }),
+  ], T0, {
+    estimates: [
+      estimate({ at: T0 - 40 * DAY, customer: 322336048, status: 'Dismissed' }),
+      estimate({ at: T0 - HOUR, customer: 322336048, status: 'Sold', soldAt: T0 - 30 * 60 * 1000 }),
+    ],
+  });
+  assert.equal(episodes.length, 1);
+  assert.equal(episodes[0].customerId, 322336048);
+  assert.equal(episodes[0].booked, true);
+  assert.equal(episodes[0].ownerId, 2);
+  assert.equal(episodes[0].firstAt, T0 - HOUR);
+
+  const { rows } = people({
+    jobs: [job({ id: 353993470, at: T0, by: 2, customer: 322336048 })],
+    estimates: [
+      estimate({ at: T0 - 40 * DAY, customer: 322336048, status: 'Dismissed' }),
+      estimate({ at: T0 - HOUR, customer: 322336048, status: 'Sold', soldAt: T0 - 30 * 60 * 1000 }),
+    ],
+  });
+  const riley = rows.find((r) => r.n === 'Riley Chen');
+  assert.equal(riley.leads, 1);
+  assert.equal(riley.bookedLeads, 1);
+});
+
+test('follow-on project jobs and recalls do not start leads', () => {
+  const followOn = buildEpisodes([], [
+    job({ id: 350000001, at: T0 - 5 * DAY, by: 2, customer: 44001 }),
+    job({ id: 353984932, at: T0, by: 2, customer: 44001 }),
+    job({ id: 354001522, at: T0 + HOUR, by: 2, customer: 44001 }),
+  ], T0 + HOUR);
+  assert.equal(followOn.length, 1);
+  assert.equal(followOn[0].firstAt, T0 - 5 * DAY);
+  assert.equal(followOn[0].booked, true);
+
+  const recalls = buildEpisodes([], [
+    job({ id: 354030353, at: T0, by: 2, customer: 44002, recallForId: 350000002 }),
+    job({ id: 353992946, at: T0 + HOUR, by: 2, customer: 44003, recallForId: 350000003 }),
+  ], T0 + HOUR);
+  assert.equal(recalls.length, 0);
+
+  const { rows } = people({
+    jobs: [
+      job({ id: 350000001, at: T0 - 5 * DAY, by: 2, customer: 44001 }),
+      job({ id: 353984932, at: T0, by: 2, customer: 44001 }),
+      job({ id: 354001522, at: T0 + HOUR, by: 2, customer: 44001 }),
+      job({ id: 354030353, at: T0, by: 2, customer: 44002, recallForId: 350000002 }),
+      job({ id: 353992946, at: T0 + HOUR, by: 2, customer: 44003, recallForId: 350000003 }),
+    ],
+  });
+  const riley = rows.find((r) => r.n === 'Riley Chen');
+  assert.equal(riley.leads, 0);
+  assert.equal(riley.bookedLeads, 0);
+});
+
+test('customer contact ids include job and estimate customers, not only CRM leads', () => {
+  assert.deepEqual(
+    customerIdsNeedingContacts([354002356, 322336048, 354002356, 0], new Set([322336048])),
+    [354002356],
+  );
 });
